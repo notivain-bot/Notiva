@@ -1,4 +1,4 @@
-import io, qrcode, urllib.request
+import io, qrcode, urllib.request, html
 import os, sqlite3, json, secrets, hashlib, hmac, time, re, decimal, threading, socket, ssl, http.client, ipaddress, urllib.parse, pathlib, base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from contextlib import contextmanager
@@ -70,6 +70,7 @@ def init():
   c.execute('CREATE TABLE IF NOT EXISTS browser_links(hash TEXT PRIMARY KEY, uid INTEGER REFERENCES users(id), expires INTEGER)')
   c.execute('CREATE TABLE IF NOT EXISTS star_invoices(payload TEXT PRIMARY KEY, uid INTEGER REFERENCES users(id), tid TEXT, bot TEXT, stars INTEGER, amount INTEGER, expires INTEGER, charge TEXT UNIQUE, paid INTEGER)')
   if 'pre_id' not in {r['name'] for r in c.execute('PRAGMA table_info(star_invoices)')}:c.execute('ALTER TABLE star_invoices ADD COLUMN pre_id TEXT')
+  put(c,'stars_enabled',False)
   c.execute('CREATE TABLE IF NOT EXISTS telegram_offsets(bot TEXT PRIMARY KEY, offset INTEGER)')
   c.execute('CREATE TABLE IF NOT EXISTS visit_counts(day TEXT PRIMARY KEY, web INTEGER DEFAULT 0, mini INTEGER DEFAULT 0)')
   c.execute('CREATE TABLE IF NOT EXISTS visitor_reports(day TEXT PRIMARY KEY)')
@@ -255,76 +256,47 @@ def tg_keyboard(ident,confirm=None):
  if confirm:return {'inline_keyboard':[[{'text':'Confirm '+confirm,'callback_data':f'dep:confirm:{confirm}:{ident}'},{'text':'Cancel','callback_data':f'dep:cancel:{ident}'}]]}
  return {'inline_keyboard':[[{'text':'Review approve','callback_data':f'dep:ask:Approved:{ident}'},{'text':'Review reject','callback_data':f'dep:ask:Rejected:{ident}'}]]}
 
-CUSTOMER_ROWS=[['Social Media Service 🛍️'],['Add Fund 💰','Refer and Earn 🤝'],['Earn Money 💸','Daily Reward 🎁'],['My Balance 💳','My Orders 📦'],['Support 🎧','My Profile 👤'],['🔗 Sync Gmail / browser']]
+CUSTOMER_ROWS=[['🛍️ Social Media Services'],['💳 My Balance','📦 My Orders'],['💰 Add Funds','👤 My Profile'],['🔗 Sync Gmail','🎧 Support']]
+CUSTOMER_COMMANDS=[('start','Open NOTIVA'),('menu','Show main menu'),('app','Open Mini App'),('balance','View wallet balance'),('orders','View orders'),('fund','Wallet information'),('profile','View account'),('sync','Link account in browser'),('support','Customer support'),('paysupport','Payment support')]
+CUSTOMER_ALIASES={label:cmd for label,cmd in [('Social Media Service 🛍️','app'),('Add Fund 💰','fund'),('My Balance 💳','balance'),('My Orders 📦','orders'),('Support 🎧','support'),('My Profile 👤','profile'),('🔗 Sync Gmail / browser','sync'),('🛍️ Social Media Services','app'),('💳 My Balance','balance'),('📦 My Orders','orders'),('💰 Add Funds','fund'),('👤 My Profile','profile'),('🔗 Sync Gmail','sync'),('🎧 Support','support')]}
 def tg_customer_keyboard():
- return {'keyboard':[[{'text':label} for label in row] for row in CUSTOMER_ROWS],'resize_keyboard':True,'is_persistent':True,'input_field_placeholder':'Choose a NOTIVA option'}
+ return {'keyboard':[[{'text':label} for label in row] for row in CUSTOMER_ROWS],'resize_keyboard':True,'is_persistent':True,'input_field_placeholder':'Choose a service…'}
 def tg_customer_app(conf,cid,text):
- tg_api(conf,'sendMessage',chat_id=cid,text=text,reply_markup={'inline_keyboard':[[{'text':'🚀 Open NOTIVA','web_app':{'url':conf['telegram_app_url']}}]]})
+ tg_api(conf,'sendMessage',chat_id=cid,text=text,parse_mode='HTML',reply_markup={'inline_keyboard':[[{'text':'🚀 Open NOTIVA','web_app':{'url':conf['telegram_app_url']}}]]})
 def tg_customer(conf,cid,text,sender=None):
- cmd=text.split(' ',1)[0].split('@',1)[0]; arg=text.partition(' ')[2].strip()
+ cmd=CUSTOMER_ALIASES.get(text,text.split(' ',1)[0].split('@',1)[0].lstrip('/'))
+ if cmd in ('referral','reward') or text in ('Refer and Earn 🤝','Earn Money 💸','Daily Reward 🎁','Invite'):cmd='menu'
+ if cmd not in {x[0] for x in CUSTOMER_COMMANDS}:return
  with db(True) as c:
   current=settings(c)
   if not current['telegram_mini_enabled'] or current['telegram_token']!=conf['telegram_token']:return
-  member=c.execute('SELECT * FROM bot_members WHERE tid=?',(cid,)).fetchone()
-  if not member:
-   ref=None
-   if cmd=='/start' and re.fullmatch(r'r_[A-Za-z0-9_-]{16}',arg):
-    r=c.execute('SELECT tid FROM bot_members WHERE code=?',(arg[2:],)).fetchone();ref=r[0] if r and r[0]!=cid else None
-   c.execute('INSERT INTO bot_members VALUES(?,?,?,?)',(cid,secrets.token_urlsafe(12),ref,now()))
-   member=c.execute('SELECT * FROM bot_members WHERE tid=?',(cid,)).fetchone()
   u=c.execute("SELECT * FROM users WHERE telegram_id=? AND role='user'",(cid,)).fetchone()
   first=False
-  if not u and sender and (cmd in ('/start','/menu','/app','/fund','/referral','/reward','/balance','/orders','/support','/paysupport','/profile','/sync') or any(text in row for row in CUSTOMER_ROWS)) and str(sender.get('id'))==cid and not sender.get('is_bot'):
+  if not u and sender and str(sender.get('id'))==cid and not sender.get('is_bot'):
    name=(' '.join(str(sender.get(k) or '') for k in ('first_name','last_name')).strip() or 'Telegram customer')[:80]
    uid=c.execute('INSERT INTO users(name,password,created,telegram_id) VALUES(?,?,?,?)',(name,password(secrets.token_urlsafe(48)),now(),cid)).lastrowid
    u=c.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone();first=True;login_alert(c,u,'New Telegram account')
-  if cmd in ('/start','/menu'):
-   name=u['name'] if u else 'customer'
-   message=(f'🎉 Congratulations, {name}! Your NOTIVA account is ready.' if first else f'✨ Welcome back, {name}!')+'\n━━━━━━━━━━━━━━━━━━\nChoose a service below. Your wallet is synced.'
-  elif cmd=='/app' or text==CUSTOMER_ROWS[0][0]:
-   message=None
-  elif text==CUSTOMER_ROWS[1][0] or cmd=='/fund':
-   if u and current['stars_enabled']:
-    stars=int(current['stars_pack']);amount=cents(current['stars_credit']);payload=secrets.token_urlsafe(24)
-    c.execute('INSERT INTO star_invoices(payload,uid,tid,bot,stars,amount,expires) VALUES(?,?,?,?,?,?,?)',(payload,u['id'],cid,current['telegram_token'].split(':')[0],stars,amount,now()+86400));message=None
-   else:message='💰 Stars top-ups are not enabled yet. No payment has been requested.'
-  elif text==CUSTOMER_ROWS[1][1] or cmd=='/referral':
-   count=c.execute('SELECT COUNT(*) FROM bot_members WHERE referred_by=?',(cid,)).fetchone()[0]
-   code=member['code'];message=None
-  elif text==CUSTOMER_ROWS[2][0]:
-   message='💸 Earn Money\nCreate useful content, offer legitimate marketing services or refer interested customers with their permission. Referral cash payouts are not enabled. No earnings are guaranteed.'
-  elif text==CUSTOMER_ROWS[2][1] or cmd=='/reward':
-   amount=max(0,min(100,int(os.environ.get('NOTIVA_DAILY_REWARD_PAISE','0'))))
-   day=time.strftime('%Y-%m-%d',time.gmtime(now()))
-   if not amount:message='🎁 Daily rewards are not enabled yet.'
-   elif not u:message='Open the Mini App to link your account before claiming a reward.'
-   elif c.execute('INSERT OR IGNORE INTO bot_daily VALUES(?,?,?)',(u['id'],day,amount)).rowcount:
-    credit(c,u['id'],amount,'Daily promotional reward '+day);message=f'🎉 Congratulations! Promotional credit ₹{amount/100:.2f} added. Not withdrawable.'
-   else:message='🎁 Today’s reward has already been claimed. Return tomorrow (UTC).'
-  elif text==CUSTOMER_ROWS[3][0] or cmd=='/balance':
-   message=f'💳 Wallet balance: ₹{u["balance"]/100:.2f}' if u else 'Open the Mini App to link your account first.'
-  elif text==CUSTOMER_ROWS[3][1] or cmd=='/orders':
-   rows=c.execute('SELECT id,total,status FROM orders WHERE uid=? ORDER BY id DESC LIMIT 10',(u['id'],)).fetchall() if u else []
-   message='📦 Your orders\n'+('\n'.join(f'#{r["id"]} · ₹{r["total"]/100:.2f} · {r["status"]}' for r in rows) if rows else ('No orders yet.' if u else 'Open the Mini App to link your account first.'))
-  elif text==CUSTOMER_ROWS[4][0] or cmd in ('/support','/paysupport'):
-   message='🎧 NOTIVA support\n'+('Email: '+current['email']+'\n' if current['email'] else '')+('Phone: '+current['phone'] if current['phone'] else '')
+  if not u:return
+  name=html.escape(u['name']);balance=f'₹{u["balance"]/100:.2f}'
+  if cmd in ('start','menu'):
+   greeting=f'🎉 Congratulations, {name}!' if first else f'✨ Welcome back, {name}!'
+   message=f'<b>{greeting}</b>\n━━━━━━━━━━━━━━━━━━\n<b>NOTIVA • Digital Services</b>\nYour account is active.\n\n💳 <b>Available balance</b> · {balance}\n\nChoose an option below.'
+  elif cmd=='app':message=None
+  elif cmd=='fund':message=f'<b>💰 Your NOTIVA wallet</b>\n━━━━━━━━━━━━━━━━━━\nAvailable balance: <b>{balance}</b>\nMinimum website deposit: ₹10\n\nPayments are not accepted inside Telegram. Approved website deposits appear here automatically.'
+  elif cmd=='balance':message=f'<b>💳 Available balance</b>\n━━━━━━━━━━━━━━━━━━\n<b>{balance}</b>\n\nYour website and Mini App use this same balance.'
+  elif cmd=='orders':
+   rows=c.execute('SELECT id,total,status FROM orders WHERE uid=? ORDER BY id DESC LIMIT 10',(u['id'],)).fetchall()
+   message='<b>📦 Your orders</b>\n━━━━━━━━━━━━━━━━━━\n'+('\n'.join(f'#{r["id"]} · ₹{r["total"]/100:.2f} · {html.escape(r["status"])}' for r in rows) if rows else 'No orders yet.')
+  elif cmd in ('support','paysupport'):
+   message='<b>🎧 NOTIVA support</b>\n━━━━━━━━━━━━━━━━━━\n'+('Email: '+html.escape(current['email'])+'\n' if current['email'] else '')+('Phone: '+html.escape(current['phone']) if current['phone'] else '')
    if not current['email'] and not current['phone']:message+='Support contact is not configured yet.'
-  elif text==CUSTOMER_ROWS[5][0] or cmd=='/sync':
-   if not u:message='Open NOTIVA first.'
-   else:
-    browser_code=secrets.token_urlsafe(32);c.execute('DELETE FROM browser_links WHERE expires<=?',(now(),));c.execute('INSERT INTO browser_links VALUES(?,?,?)',(tokenhash(browser_code),u['id'],now()+300));message=None
-  elif text==CUSTOMER_ROWS[4][1] or cmd=='/profile':
-   message=f'👤 Account #{u["id"]}\nName: {u["name"]}\nEmail: {u["email"] or "Not added"}' if u else 'Open the Mini App to link your account first.'
-  else:return
- if cmd=='/referral' or text==CUSTOMER_ROWS[1][1]:
-  bot=tg_api(conf,'getMe');username=bot.get('username','') if isinstance(bot,dict) else ''
-  message=f'🤝 Your referral link: https://t.me/{username}?start=r_{code}\nNew bot starts credited to your link: {count}\nCash rewards are not enabled.' if re.fullmatch(r'[A-Za-z0-9_]{5,32}',username) else 'Referral link temporarily unavailable.'
- if 'payload' in locals():
-  tg_api(conf,'sendInvoice',chat_id=cid,title='NOTIVA service credit',description=f'₹{amount/100:.2f} non-withdrawable service credit in your shared wallet. No cash transfer.',payload=payload,currency='XTR',start_parameter='notiva-credit',prices=[{'label':'Service credit','amount':stars}]);return
+  elif cmd=='sync':
+   browser_code=secrets.token_urlsafe(32);c.execute('DELETE FROM browser_links WHERE expires<=?',(now(),));c.execute('INSERT INTO browser_links VALUES(?,?,?)',(tokenhash(browser_code),u['id'],now()+300));message=None
+  elif cmd=='profile':message=f'<b>👤 Your profile</b>\n━━━━━━━━━━━━━━━━━━\nName: {name}\nAccount: #{u["id"]}\nEmail: {html.escape(u["email"] or "Not linked")}\nBalance: <b>{balance}</b>'
  if 'browser_code' in locals():
-  tg_api(conf,'sendMessage',chat_id=cid,text='Open in your browser to securely access your same account and link Google. This private link expires in 5 minutes. Never forward it.',reply_markup={'inline_keyboard':[[{'text':'🔗 Sync account in browser','url':conf['telegram_app_url'].rstrip('/')+'/#sync='+browser_code}]]});return
- if message is None:tg_customer_app(conf,cid,'🛍️ Tap below to open NOTIVA securely.');return
- tg_api(conf,'sendMessage',chat_id=cid,text=message,reply_markup=tg_customer_keyboard())
+  tg_api(conf,'sendMessage',chat_id=cid,text='<b>🔗 Sync your account</b>\nOpen in your regular browser to link Google securely. This private link expires in 5 minutes. Never forward it.',parse_mode='HTML',reply_markup={'inline_keyboard':[[{'text':'Sync account in browser','url':conf['telegram_app_url'].rstrip('/')+'/#sync='+browser_code}]]});return
+ if message is None:tg_customer_app(conf,cid,'<b>🛍️ NOTIVA • Social Media Services</b>\nTap below to browse your account.');return
+ tg_api(conf,'sendMessage',chat_id=cid,text=message,parse_mode='HTML',reply_markup=tg_customer_keyboard())
 
 def star_payment(conf,update):
  pre=update.get('pre_checkout_query');msg=update.get('message',{});paid=msg.get('successful_payment')
@@ -335,7 +307,7 @@ def star_payment(conf,update):
   current=settings(c);row=c.execute('SELECT * FROM star_invoices WHERE payload=?',(payload,)).fetchone()
   valid=bool(row and row['tid']==tid and row['bot']==bot and item.get('currency')=='XTR' and item.get('total_amount')==row['stars'] and current['telegram_token'].split(':')[0]==bot)
   if pre:
-   ok=valid and row['paid'] is None and row['expires']>=now() and current['stars_enabled'] and row['pre_id'] in (None,pre['id'])
+   ok=False # new checkout disabled; already successful legacy payments still reconcile
    if ok:c.execute('UPDATE star_invoices SET pre_id=? WHERE payload=?',(pre['id'],payload))
   elif valid and row['paid'] is None:
    charge=item.get('telegram_payment_charge_id','')
@@ -344,7 +316,7 @@ def star_payment(conf,update):
   elif not pre:return True
  if pre:
   args={'pre_checkout_query_id':pre['id'],'ok':bool(ok)}
-  if not ok:args['error_message']='Invoice expired or unavailable. Open Add Fund again.'
+  if not ok:args['error_message']='New payments are not available inside Telegram.'
   tg_api(conf,'answerPreCheckoutQuery',**args)
  else:tg_api(conf,'sendMessage',chat_id=tid,text=f'🎉 Payment received! ₹{row["amount"]/100:.2f} service credit added to your shared wallet.')
  return True
@@ -594,7 +566,7 @@ class Handler(BaseHTTPRequestHandler):
    u=self.session(c);uid=u['id']
    if m=='POST' and p in ('payment-qr','deposit','order'):
     match=re.search(r'notiva_session=([a-f0-9]{64})',self.headers.get('Cookie',''))
-    if self.headers.get('X-Notiva-Mini')=='1' or (match and c.execute('SELECT 1 FROM mini_sessions WHERE hash=?',(tokenhash(match[1]),)).fetchone()):raise Problem('Digital purchases inside Telegram require Stars; Mini App checkout is not enabled',403)
+    if self.headers.get('X-Notiva-Mini')=='1' or (match and c.execute('SELECT 1 FROM mini_sessions WHERE hash=?',(tokenhash(match[1]),)).fetchone()):raise Problem('Purchases and deposits are unavailable inside the Mini App',403)
    if m=='GET' and p=='account':return {'user':self.publicuser(u),'orders':[dict(r) for r in c.execute('SELECT * FROM orders WHERE uid=? ORDER BY id DESC LIMIT 200',(uid,))],'deposits':[dict(r) for r in c.execute('SELECT id,uid,amount,utr,status,created FROM deposits WHERE uid=? ORDER BY id DESC LIMIT 200',(uid,))]}
    if m=='POST' and p=='payment-seen':
     c.execute("UPDATE deposits SET celebrated=1 WHERE uid=? AND id=? AND status='Approved'",(uid,int(a['id'])))
@@ -695,7 +667,9 @@ class Handler(BaseHTTPRequestHandler):
   if m=='POST' and p=='telegram-menu':
    with db() as c:conf=settings(c)
    if not conf['telegram_mini_enabled']:raise Problem('Enable Mini App first')
-   try:tg_api(conf,'setChatMenuButton',menu_button={'type':'web_app','text':'Open NOTIVA','web_app':{'url':conf['telegram_app_url']}})
+   try:
+    tg_api(conf,'setChatMenuButton',menu_button={'type':'web_app','text':'Open NOTIVA','web_app':{'url':conf['telegram_app_url']}})
+    tg_api(conf,'setMyCommands',commands=[{'command':k,'description':v} for k,v in CUSTOMER_COMMANDS])
    except Exception:raise Problem('Telegram menu setup failed',502)
    return {'ok':True}
   if m=='GET' and p=='dashboard':
@@ -777,13 +751,7 @@ class Handler(BaseHTTPRequestHandler):
     if a.get('admin_bot_clear') is True:put(c,'telegram_admin_token','');put(c,'stars_enabled',False)
     current=settings(c)
     if current['telegram_admin_token'] and current['telegram_admin_token'].split(':')[0]==current['telegram_token'].split(':')[0]:raise Problem('Customer and admin bots must be different bots')
-    if 'stars_enabled' in a:put(c,'stars_enabled',a['stars_enabled'] is True)
-    if 'stars_pack' in a:
-     n=decimalval(a['stars_pack'],1,10000)
-     if n!=int(n):raise Problem('Stars must be a whole number')
-     put(c,'stars_pack',str(int(n)))
-    if 'stars_credit' in a:put(c,'stars_credit',str(decimalval(a['stars_credit'],10,100000)))
-    if settings(c)['stars_enabled'] and not (settings(c)['telegram_admin_token'] and settings(c)['telegram_chat_id']):raise Problem('Configure admin alerts before enabling Stars')
+    put(c,'stars_enabled',False)
     if settings(c)['telegram_admin_token'] and not re.fullmatch(r'[1-9][0-9]{0,19}',settings(c)['telegram_chat_id']):raise Problem('Admin bot requires your private numeric chat ID')
     if settings(c)['telegram_controls'] and not re.fullmatch(r'[1-9][0-9]{0,19}',settings(c)['telegram_chat_id']):raise Problem('Bot controls require your private numeric Telegram user/chat ID')
     if 'upi_id' in a:
