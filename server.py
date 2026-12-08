@@ -23,7 +23,9 @@ def db(write=False):
  except: c.rollback(); raise
  finally:c.close()
 DEFAULT={'upi_id':'','upi_name':'NOTIVA','phone':'','email':'','qr':'','provider_url':'','provider_key':'','fx':'1','markup_percent':'20','markup_fixed':'0','banner':'Order right now 🍃','brand':'NOTIVA','subtitle':'VIP Growth Infrastructure','notices':[],'telegram_token':'','telegram_chat_id':'','google_client_id':'','google_client_secret':'','google_redirect_uri':'','contact_alerts':False}
-def settings(c): return {**DEFAULT,**{r['key']:json.loads(r['value']) for r in c.execute('SELECT * FROM settings')}}
+def settings(c,keys=None):
+ if keys is None:return {**DEFAULT,**{r['key']:json.loads(r['value']) for r in c.execute('SELECT * FROM settings')}}
+ keys=tuple(keys);return {**{k:DEFAULT[k] for k in keys},**{r['key']:json.loads(r['value']) for r in c.execute('SELECT * FROM settings WHERE key IN ('+','.join('?' for _ in keys)+')',keys)}}
 def put(c,k,v):c.execute('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(k,json.dumps(v)))
 def init():
  pathlib.Path(DB).parent.mkdir(parents=True,exist_ok=True)
@@ -35,6 +37,15 @@ def init():
   if 'proof' not in cols:c.execute('ALTER TABLE deposits ADD COLUMN proof TEXT')
   if 'proof_hash' not in cols:c.execute('ALTER TABLE deposits ADD COLUMN proof_hash TEXT')
   c.execute('CREATE UNIQUE INDEX IF NOT EXISTS deposit_proof_hash ON deposits(proof_hash)')
+  if 'celebrated' not in cols:
+   c.execute('ALTER TABLE deposits ADD COLUMN celebrated INTEGER NOT NULL DEFAULT 0')
+   c.execute("UPDATE deposits SET celebrated=1 WHERE status='Approved'")
+  c.execute('CREATE TABLE IF NOT EXISTS catalog_revision(id INTEGER PRIMARY KEY CHECK(id=1), rev INTEGER NOT NULL)')
+  c.execute('INSERT OR IGNORE INTO catalog_revision VALUES(1,1)')
+  for table in ('services','settings'):
+   for operation in ('INSERT','UPDATE','DELETE'):
+    c.execute(f'CREATE TRIGGER IF NOT EXISTS rev_{table}_{operation.lower()} AFTER {operation} ON {table} BEGIN UPDATE catalog_revision SET rev=rev+1 WHERE id=1; END')
+
   c.execute("CREATE TABLE IF NOT EXISTS telegram_outbox(id INTEGER PRIMARY KEY, message TEXT NOT NULL, deposit_id INTEGER, attempts INTEGER DEFAULT 0, next_try INTEGER NOT NULL, sent INTEGER, error TEXT)")
   cols={r['name'] for r in c.execute('PRAGMA table_info(users)')}
   if 'google_sub' not in cols:c.execute('ALTER TABLE users ADD COLUMN google_sub TEXT')
@@ -53,7 +64,7 @@ def cents(x):return int((decimalval(x,0,10000000)*100).quantize(D(1),rounding=RO
 def sale(s,conf):
  return D(s['override']) if s['override'] is not None else (D(s['rate'])*D(conf['fx'])*(1+D(conf['markup_percent'])/100)+D(conf['markup_fixed'])).quantize(D('.01'),rounding=ROUND_CEILING)
 def catalog(c,admin=False):
- conf=settings(c); out=[]
+ conf=settings(c,('fx','markup_percent','markup_fixed')); out=[]
  for s in c.execute('SELECT * FROM services'):
   if not admin and (not s['active'] or not s['available'] or s['type'].lower()!='default'):continue
   price=sale(s,conf); item=dict(id=s['id'],name=s['alias'] or s['name'],platform=s['platform'],detail=s['category'],rate=float(price),min=s['min'],max=s['max'])
@@ -256,7 +267,12 @@ class Handler(BaseHTTPRequestHandler):
    self.reply({'user':user},cookie=self.cookie(t,604800));return
   if m=='GET' and p=='public':
    with db() as c:
-    conf=settings(c);u=self.session(c,False);return {'config':{**{k:conf[k] for k in ('phone','email','notices','banner','brand','subtitle')},'upi_ready':bool(conf['upi_id']),'google_ready':google_config(conf),'contact_alerts':bool(conf['contact_alerts'])},'services':catalog(c),'user':self.publicuser(u),'read':[r[0] for r in c.execute('SELECT notice_id FROM notice_reads WHERE uid=?',(u['id'],))] if u else []}
+    c.execute('BEGIN');conf=settings(c,('phone','email','notices','banner','brand','subtitle','upi_id','google_client_id','google_client_secret','google_redirect_uri','contact_alerts'));u=self.session(c,False);rev=c.execute('SELECT rev FROM catalog_revision WHERE id=1').fetchone()[0]
+    requested=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('rev',[''])[0]
+    result={'config':{**{k:conf[k] for k in ('phone','email','notices','banner','brand','subtitle')},'upi_ready':bool(conf['upi_id']),'google_ready':google_config(conf),'contact_alerts':bool(conf['contact_alerts'])},'catalog_revision':rev,'user':self.publicuser(u),'read':[r[0] for r in c.execute('SELECT notice_id FROM notice_reads WHERE uid=?',(u['id'],))] if u else [],'server_time':now(),'payment_events':[]}
+    if requested!=str(rev):result['services']=catalog(c)
+    if u:result['payment_events']=[dict(r) for r in c.execute("SELECT id,amount,status,created FROM deposits WHERE uid=? AND (status='Pending' OR (status='Approved' AND celebrated=0)) ORDER BY id DESC LIMIT 30",(u['id'],))]
+    return result
   if m=='POST' and p=='logout':
    with db(True) as c:
     match=re.search(r'notiva_session=([a-f0-9]{64})',self.headers.get('Cookie',''))
@@ -268,6 +284,9 @@ class Handler(BaseHTTPRequestHandler):
   with db(m=='POST') as c:
    u=self.session(c);uid=u['id']
    if m=='GET' and p=='account':return {'user':self.publicuser(u),'orders':[dict(r) for r in c.execute('SELECT * FROM orders WHERE uid=? ORDER BY id DESC LIMIT 200',(uid,))],'deposits':[dict(r) for r in c.execute('SELECT id,uid,amount,utr,status,created FROM deposits WHERE uid=? ORDER BY id DESC LIMIT 200',(uid,))]}
+   if m=='POST' and p=='payment-seen':
+    c.execute("UPDATE deposits SET celebrated=1 WHERE uid=? AND id=? AND status='Approved'",(uid,int(a['id'])))
+    return {'ok':True}
    if m=='POST' and p=='notice-read':
     ids=a.get('ids',[]); valid={n['id'] for n in settings(c)['notices']}
     if not isinstance(ids,list) or len(ids)>100:raise Problem('Invalid notices')
@@ -292,10 +311,11 @@ class Handler(BaseHTTPRequestHandler):
     if not 1000<=amount<=10000000 or (utr and not re.fullmatch(r'[A-Z0-9-]{6,50}',utr)) or not (utr or proof):raise Problem('Enter amount (₹10 to ₹100,000) and a valid UTR or screenshot')
     if not settings(c)['upi_id']:raise Problem('UPI payment is not configured')
     if c.execute("SELECT COUNT(*) FROM deposits WHERE uid=? AND status='Pending'",(uid,)).fetchone()[0]>=10:raise Problem('Too many pending deposits',429)
-    try:did=c.execute("INSERT INTO deposits(uid,amount,utr,status,created,proof,proof_hash) VALUES(?,?,?,'Pending',?,?,?)",(uid,amount,utr,now(),proof,proof_hash)).lastrowid
+    created=now()
+    try:did=c.execute("INSERT INTO deposits(uid,amount,utr,status,created,proof,proof_hash) VALUES(?,?,?,'Pending',?,?,?)",(uid,amount,utr,created,proof,proof_hash)).lastrowid
     except sqlite3.IntegrityError:raise Problem('Transaction reference or identical screenshot already submitted',409)
     enqueue(c,f'💳 NOTIVA • Payment request #{did}\nUser #{uid}\nAmount: ₹{amount/100:.2f}\nUTR: {utr or "Not provided"}\nStatus: Pending — verify bank credit before approving.',did)
-    return {'ok':True,'id':did}
+    return {'ok':True,'id':did,'created':created,'review_by':created+600,'server_time':now()}
    if m=='POST' and p=='order':
     req=str(a['request_id']);
     if not re.fullmatch(r'[a-zA-Z0-9-]{16,80}',req):raise Problem('Invalid request ID')
