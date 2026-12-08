@@ -1,4 +1,4 @@
-import io, qrcode
+import io, qrcode, urllib.request
 import os, sqlite3, json, secrets, hashlib, hmac, time, re, decimal, threading, socket, ssl, http.client, ipaddress, urllib.parse, pathlib, base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from contextlib import contextmanager
@@ -22,7 +22,7 @@ def db(write=False):
   c.commit()
  except: c.rollback(); raise
  finally:c.close()
-DEFAULT={'upi_id':'','upi_name':'NOTIVA','phone':'','email':'','qr':'','provider_url':'','provider_key':'','fx':'1','markup_percent':'20','markup_fixed':'0','banner':'Order right now 🍃','brand':'NOTIVA','subtitle':'VIP Growth Infrastructure','notices':[],'telegram_token':'','telegram_chat_id':''}
+DEFAULT={'upi_id':'','upi_name':'NOTIVA','phone':'','email':'','qr':'','provider_url':'','provider_key':'','fx':'1','markup_percent':'20','markup_fixed':'0','banner':'Order right now 🍃','brand':'NOTIVA','subtitle':'VIP Growth Infrastructure','notices':[],'telegram_token':'','telegram_chat_id':'','google_client_id':'','google_client_secret':'','google_redirect_uri':'','contact_alerts':False}
 def settings(c): return {**DEFAULT,**{r['key']:json.loads(r['value']) for r in c.execute('SELECT * FROM settings')}}
 def put(c,k,v):c.execute('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(k,json.dumps(v)))
 def init():
@@ -36,6 +36,12 @@ def init():
   if 'proof_hash' not in cols:c.execute('ALTER TABLE deposits ADD COLUMN proof_hash TEXT')
   c.execute('CREATE UNIQUE INDEX IF NOT EXISTS deposit_proof_hash ON deposits(proof_hash)')
   c.execute("CREATE TABLE IF NOT EXISTS telegram_outbox(id INTEGER PRIMARY KEY, message TEXT NOT NULL, deposit_id INTEGER, attempts INTEGER DEFAULT 0, next_try INTEGER NOT NULL, sent INTEGER, error TEXT)")
+  cols={r['name'] for r in c.execute('PRAGMA table_info(users)')}
+  if 'google_sub' not in cols:c.execute('ALTER TABLE users ADD COLUMN google_sub TEXT')
+  if 'contact_consent' not in cols:c.execute('ALTER TABLE users ADD COLUMN contact_consent INTEGER DEFAULT 0')
+  c.execute('CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub ON users(google_sub)')
+  c.execute('CREATE TABLE IF NOT EXISTS oauth_states(state TEXT PRIMARY KEY, verifier TEXT, expires INTEGER, link_session TEXT)')
+  c.execute('CREATE TABLE IF NOT EXISTS admin_audit(id INTEGER PRIMARY KEY, actor INTEGER, action TEXT, detail TEXT, created INTEGER)')
   email=os.environ.get('NOTIVA_ADMIN_EMAIL','').lower().strip(); pw=os.environ.get('NOTIVA_ADMIN_PASSWORD','')
   if not c.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():
    if not email or len(pw)<12:raise RuntimeError('Set NOTIVA_ADMIN_EMAIL and NOTIVA_ADMIN_PASSWORD (12+ characters) before first start.')
@@ -127,9 +133,59 @@ def telegram_worker():
  while True:
   try:time.sleep(1 if deliver_one() else 3)
   except Exception:time.sleep(5)
+def google_config(conf):
+ return all(conf.get(k) for k in ('google_client_id','google_client_secret','google_redirect_uri'))
+def google_identity(conf,code,verifier):
+ # Fixed Google endpoints; never accept tokens or identities from the browser.
+ body=urllib.parse.urlencode({'code':code,'client_id':conf['google_client_id'],'client_secret':conf['google_client_secret'],'redirect_uri':conf['google_redirect_uri'],'grant_type':'authorization_code','code_verifier':verifier}).encode()
+ with urllib.request.urlopen(urllib.request.Request('https://oauth2.googleapis.com/token',data=body,headers={'Content-Type':'application/x-www-form-urlencoded'}),timeout=15) as r: tokens=json.loads(r.read(65536))
+ with urllib.request.urlopen(urllib.request.Request('https://openidconnect.googleapis.com/v1/userinfo',headers={'Authorization':'Bearer '+tokens['access_token']}),timeout=15) as r: user=json.loads(r.read(65536))
+ if user.get('email_verified') is not True or not user.get('sub') or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',str(user.get('email',''))):raise Problem('Google account email is not verified',403)
+ return user
+def login_alert(c,u,kind):
+ conf=settings(c);msg=f'🔐 NOTIVA • {kind}\nUser #{u["id"]}'
+ if conf['contact_alerts'] and u['contact_consent']:
+  msg+=f'\nEmail: {u["email"]}\nPhone: {u["phone"] or "Not provided"}'
+ enqueue(c,msg)
+def google_account(c,identity,link_session):
+ sub=str(identity['sub']);email=str(identity['email']).strip().lower();name=str(identity.get('name') or email.split('@')[0])[:80]
+ if len(sub)>255 or len(email)>254:raise Problem('Invalid Google identity')
+ linked=c.execute('SELECT * FROM users WHERE google_sub=?',(sub,)).fetchone()
+ if link_session:
+  u=c.execute('SELECT u.* FROM users u JOIN sessions s ON s.uid=u.id WHERE s.hash=? AND s.expires>?',(link_session,now())).fetchone()
+  if not u or u['role']!='user' or u['email']!=email or (linked and linked['id']!=u['id']) or (u['google_sub'] and u['google_sub']!=sub):raise Problem('Use the matching email and sign in again before linking Google',403)
+  c.execute('UPDATE users SET google_sub=? WHERE id=?',(sub,u['id']));uid=u['id'];kind='Google linked'
+ elif linked:
+  if linked['role']!='user':raise Problem('Admin must use password login',403)
+  uid=linked['id'];kind='Google sign-in'
+ else:
+  if c.execute('SELECT 1 FROM users WHERE email=?',(email,)).fetchone():raise Problem('Existing email: sign in with password and link Google in Profile',409)
+  uid=c.execute('INSERT INTO users(name,email,password,created,google_sub) VALUES(?,?,?,?,?)',(name,email,password(secrets.token_urlsafe(48)),now(),sub)).lastrowid;kind='New Google account'
+ u=c.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone();login_alert(c,u,kind);return u
+
 LIMITS={};LOCK=threading.Lock()
 class Handler(BaseHTTPRequestHandler):
- def log_message(self,*args):super().log_message(*args)
+ def log_message(self,fmt,*args):
+  if '/auth/google/callback' not in self.path:super().log_message(fmt,*args)
+ def redirect(self,url,cookies=()):
+  self.send_response(303);self.send_header('Location',url);self.send_header('Cache-Control','no-store');self.send_header('Referrer-Policy','no-referrer')
+  for cookie in cookies:self.send_header('Set-Cookie',cookie)
+  self.send_header('Content-Length','0');self.end_headers()
+ def oauth_cookie(self,value,age):return f'notiva_oauth={value}; Path=/auth/google/callback; HttpOnly; SameSite=Lax; Max-Age={age}'+('; Secure' if os.environ.get('NOTIVA_SECURE_COOKIE','1')=='1' else '')
+ def google_callback(self):
+  try:
+   q=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query);state=q.get('state',[''])[0];code=q.get('code',[''])[0]
+   match=re.search(r'(?:^|;\s*)notiva_oauth=([a-f0-9]{64})(?:;|$)',self.headers.get('Cookie',''))
+   if not match or not hmac.compare_digest(match[1],state) or not code:raise Problem('Google sign-in cancelled or expired')
+   with db(True) as c:
+    flow=c.execute('SELECT * FROM oauth_states WHERE state=? AND expires>?',(tokenhash(state),now())).fetchone();c.execute('DELETE FROM oauth_states WHERE state=?',(tokenhash(state),));conf=settings(c)
+   if not flow or not google_config(conf):raise Problem('Google sign-in expired')
+   identity=google_identity(conf,code,flow['verifier'])
+   with db(True) as c:
+    u=google_account(c,identity,flow['link_session']);t=secrets.token_hex(32);c.execute('INSERT INTO sessions VALUES(?,?,?)',(tokenhash(t),u['id'],now()+604800))
+   self.redirect('/?auth=google-ok',(self.cookie(t,604800),self.oauth_cookie('',0)))
+  except Problem as e:self.redirect('/?auth='+urllib.parse.quote(str(e)),(self.oauth_cookie('',0),))
+  except Exception:self.redirect('/?auth=Google%20sign-in%20failed',(self.oauth_cookie('',0),))
  def reply(self,data,status=200,cookie=None):
   raw=json.dumps(data,ensure_ascii=False).encode();self.send_response(status);self.send_header('Content-Type','application/json; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('X-Frame-Options','DENY');self.send_header('Content-Length',str(len(raw)))
   if cookie:self.send_header('Set-Cookie',cookie)
@@ -139,7 +195,7 @@ class Handler(BaseHTTPRequestHandler):
   if required and not u:raise Problem('Sign in first',401)
   if admin and (not u or u['role']!='admin'):raise Problem('Admin access required',403)
   return u
- def publicuser(self,u):return {k:u[k] for k in ('id','name','email','phone','role','balance')} if u else None
+ def publicuser(self,u):return {k:u[k] for k in ('id','name','email','phone','role','balance','contact_consent')} | {'google_linked':bool(u['google_sub'])} if u else None
  def cookie(self,t,age):return f'notiva_session={t}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}'+('; Secure' if os.environ.get('NOTIVA_SECURE_COOKIE','1')=='1' else '')
  def body(self):
   if self.headers.get('X-Notiva-Request')!='1' or self.headers.get('Content-Type','').split(';')[0]!='application/json':raise Problem('Invalid request',403)
@@ -151,6 +207,7 @@ class Handler(BaseHTTPRequestHandler):
  def run(self,method):
   path=urllib.parse.urlsplit(self.path).path
   try:
+   if method=='GET' and path=='/auth/google/callback':self.google_callback();return
    if method=='GET' and path in ('/','/index.html','/admin','/admin.html'):
     f=ROOT/'public'/('admin.html' if 'admin' in path else 'index.html');raw=f.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(raw)));self.send_header('Cache-Control','no-cache');self.send_header('X-Frame-Options','DENY');self.send_header('X-Content-Type-Options','nosniff');self.end_headers();self.wfile.write(raw);return
    if not path.startswith('/api/'):raise Problem('Not found',404)
@@ -162,6 +219,22 @@ class Handler(BaseHTTPRequestHandler):
  def do_GET(self):self.run('GET')
  def do_POST(self):self.run('POST')
  def route(self,m,p,a):
+  if m=='POST' and p=='google-start':
+   with LOCK:
+    k='google:'+self.client_address[0];recent=[t for t in LIMITS.get(k,[]) if t>now()-60];LIMITS[k]=recent+[now()]
+    if len(recent)>=20:raise Problem('Too many Google sign-in attempts; try later',429)
+   with db(True) as c:
+    conf=settings(c)
+    if not google_config(conf):raise Problem('Google sign-in has not been configured',503)
+    link=None
+    if a.get('link') is True:
+     u=self.session(c)
+     if u['role']!='user':raise Problem('Admin uses password login',403)
+     match=re.search(r'notiva_session=([a-f0-9]{64})',self.headers.get('Cookie',''));link=tokenhash(match[1])
+    state=secrets.token_hex(32);verifier=secrets.token_urlsafe(48);challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
+    c.execute('DELETE FROM oauth_states WHERE expires<=?',(now(),));c.execute('INSERT INTO oauth_states VALUES(?,?,?,?)',(tokenhash(state),verifier,now()+600,link))
+   url='https://accounts.google.com/o/oauth2/v2/auth?'+urllib.parse.urlencode({'client_id':conf['google_client_id'],'redirect_uri':conf['google_redirect_uri'],'response_type':'code','scope':'openid email profile','state':state,'code_challenge':challenge,'code_challenge_method':'S256','prompt':'select_account'})
+   self.reply({'url':url},cookie=self.oauth_cookie(state,600));return
   if m=='POST' and p in ('register','login'):
    with LOCK:
     k=self.client_address[0]; recent=[t for t in LIMITS.get(k,[]) if t>now()-60];LIMITS[k]=recent+[now()]
@@ -175,14 +248,15 @@ class Handler(BaseHTTPRequestHandler):
      phone=str(a.get('phone','')).strip()
      if phone and not re.fullmatch(r'\+?[0-9]{10,15}',phone):raise Problem('Enter a valid phone number with country code if needed')
      if u:raise Problem('Email already registered',409)
-     uid=c.execute('INSERT INTO users(name,email,password,created,phone) VALUES(?,?,?,?,?)',(name,email,password(pw),now(),phone)).lastrowid;u=c.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone()
-     enqueue(c,f'👤 NOTIVA • New registration\nUser #{uid} — {name}')
+     uid=c.execute('INSERT INTO users(name,email,password,created,phone,contact_consent) VALUES(?,?,?,?,?,?)',(name,email,password(pw),now(),phone,int(a.get("contact_consent") is True))).lastrowid;u=c.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone()
+     login_alert(c,u,'New registration')
     elif not u or not check_password(pw,u['password']):raise Problem('Incorrect email or password',401)
+    if p=='login' and u['role']=='user':login_alert(c,u,'Password sign-in')
     t=secrets.token_hex(32);c.execute('DELETE FROM sessions WHERE expires<=?',(now(),));c.execute('INSERT INTO sessions VALUES(?,?,?)',(tokenhash(t),u['id'],now()+604800));user=self.publicuser(u)
    self.reply({'user':user},cookie=self.cookie(t,604800));return
   if m=='GET' and p=='public':
    with db() as c:
-    conf=settings(c);u=self.session(c,False);return {'config':{**{k:conf[k] for k in ('phone','email','notices','banner','brand','subtitle')},'upi_ready':bool(conf['upi_id'])},'services':catalog(c),'user':self.publicuser(u),'read':[r[0] for r in c.execute('SELECT notice_id FROM notice_reads WHERE uid=?',(u['id'],))] if u else []}
+    conf=settings(c);u=self.session(c,False);return {'config':{**{k:conf[k] for k in ('phone','email','notices','banner','brand','subtitle')},'upi_ready':bool(conf['upi_id']),'google_ready':google_config(conf),'contact_alerts':bool(conf['contact_alerts'])},'services':catalog(c),'user':self.publicuser(u),'read':[r[0] for r in c.execute('SELECT notice_id FROM notice_reads WHERE uid=?',(u['id'],))] if u else []}
   if m=='POST' and p=='logout':
    with db(True) as c:
     match=re.search(r'notiva_session=([a-f0-9]{64})',self.headers.get('Cookie',''))
@@ -207,7 +281,12 @@ class Handler(BaseHTTPRequestHandler):
    if m=='POST' and p=='profile':
     name=str(a['name']).strip()[:80]
     if not name:raise Problem('Name required')
-    c.execute('UPDATE users SET name=? WHERE id=?',(name,uid));return {'ok':True}
+    phone=str(a.get('phone',u['phone'] or '')).strip()
+    if phone and not re.fullmatch(r'\+?[0-9]{10,15}',phone):raise Problem('Invalid phone number')
+    consent=int(a.get('contact_consent') is True) if 'contact_consent' in a else u['contact_consent']
+    c.execute('UPDATE users SET name=?,phone=?,contact_consent=? WHERE id=?',(name,phone,consent,uid))
+    if consent and (phone!=u['phone'] or not u['contact_consent']):login_alert(c,c.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone(),'Contact preferences updated')
+    return {'ok':True}
    if m=='POST' and p=='deposit':
     amount=cents(a['amount']);utr=str(a.get('utr') or '').strip().upper() or None;proof,proof_hash=payment_proof(a.get('proof'))
     if not 1000<=amount<=10000000 or (utr and not re.fullmatch(r'[A-Z0-9-]{6,50}',utr)) or not (utr or proof):raise Problem('Enter amount (₹10 to ₹100,000) and a valid UTR or screenshot')
@@ -258,7 +337,7 @@ class Handler(BaseHTTPRequestHandler):
  def admin(self,m,p,a):
   if m=='GET' and p=='dashboard':
    with db() as c:
-    conf=settings(c);conf['provider_key']='' ;conf['key_configured']=bool(settings(c)['provider_key']);conf['telegram_configured']=bool(conf['telegram_token'] and conf['telegram_chat_id']);conf['telegram_token']='';return {'config':conf,'services':catalog(c,True),'users':[dict(r) for r in c.execute('SELECT id,name,email,phone,role,balance,created FROM users ORDER BY id DESC')],'orders':[dict(r) for r in c.execute('SELECT o.*,u.email FROM orders o JOIN users u ON u.id=o.uid ORDER BY o.id DESC LIMIT 500')],'deposits':[dict(r) for r in c.execute('SELECT d.id,d.uid,d.amount,d.utr,d.status,d.created,(d.proof IS NOT NULL) AS has_proof,u.email FROM deposits d JOIN users u ON u.id=d.uid ORDER BY d.id DESC LIMIT 500')]}
+    conf=settings(c);conf['provider_key']='' ;conf['key_configured']=bool(settings(c)['provider_key']);conf['telegram_configured']=bool(conf['telegram_token'] and conf['telegram_chat_id']);conf['telegram_token']='';conf['google_configured']=google_config(conf);conf['google_client_secret']='';return {'config':conf,'services':catalog(c,True),'users':[dict(r) for r in c.execute('SELECT id,name,email,phone,role,balance,created FROM users ORDER BY id DESC')],'orders':[dict(r) for r in c.execute('SELECT o.*,u.email FROM orders o JOIN users u ON u.id=o.uid ORDER BY o.id DESC LIMIT 500')],'deposits':[dict(r) for r in c.execute('SELECT d.id,d.uid,d.amount,d.utr,d.status,d.created,(d.proof IS NOT NULL) AS has_proof,u.email FROM deposits d JOIN users u ON u.id=d.uid ORDER BY d.id DESC LIMIT 500')]}
   if m=='GET' and p.startswith('proof/'):
    with db() as c:
     d=c.execute('SELECT proof FROM deposits WHERE id=?',(int(p.split('/')[1]),)).fetchone()
@@ -266,6 +345,13 @@ class Handler(BaseHTTPRequestHandler):
     return {'proof':d['proof']}
   if m=='GET' and p=='telegram-status':
    with db() as c:return {'pending':c.execute('SELECT COUNT(*) FROM telegram_outbox WHERE sent IS NULL AND attempts<12').fetchone()[0],'failed':c.execute('SELECT COUNT(*) FROM telegram_outbox WHERE sent IS NULL AND attempts>=12').fetchone()[0],'sent':c.execute('SELECT COUNT(*) FROM telegram_outbox WHERE sent IS NOT NULL').fetchone()[0]}
+  if m=='POST' and p=='provider-balance':
+   with db() as c:conf=settings(c)
+   r=provider(conf,'balance')
+   if not isinstance(r,dict) or 'balance' not in r:raise Problem('Provider balance unavailable',502)
+   return {'balance':str(r['balance'])[:80],'currency':str(r.get('currency',''))[:20]}
+  if m=='GET' and p=='audit':
+   with db() as c:return {'rows':[dict(r) for r in c.execute('SELECT * FROM admin_audit ORDER BY id DESC LIMIT 200')]}
   if m=='POST' and p=='telegram-test':
    with db() as c:conf=settings(c)
    try:telegram_send(conf,'✅ NOTIVA • Telegram alerts connected.')
@@ -294,6 +380,16 @@ class Handler(BaseHTTPRequestHandler):
   with db(True) as c:
    if p=='settings':
     old=settings(c)
+    if 'contact_alerts' in a:put(c,'contact_alerts',a['contact_alerts'] is True)
+    for k in ('google_client_id','google_client_secret','google_redirect_uri'):
+     if k not in a:continue
+     val=str(a[k]).strip()
+     if len(val)>1000:raise Problem('Google setting too long')
+     if k=='google_client_secret' and not val:continue
+     if k=='google_redirect_uri' and val:
+      u=urllib.parse.urlsplit(val)
+      if u.scheme!='https' or not u.hostname or u.username or u.password or u.query or u.fragment or u.path!='/auth/google/callback':raise Problem('Use your HTTPS site URL followed by /auth/google/callback')
+     put(c,k,val)
     if a.get('telegram_clear') is True:put(c,'telegram_token','');put(c,'telegram_chat_id','')
     else:
      token=str(a.get('telegram_token','')).strip();chat=str(a.get('telegram_chat_id',old['telegram_chat_id'])).strip()
@@ -327,6 +423,10 @@ class Handler(BaseHTTPRequestHandler):
      if qr and not re.fullmatch(r'data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+',qr):raise Problem('Upload a PNG, JPEG or WebP QR image')
      if len(qr)>2000000:raise Problem('QR image too large')
      put(c,'qr',qr)
+   elif p=='bulk-service':
+    ids=a.get('ids',[])
+    if not isinstance(ids,list) or not 1<=len(ids)<=1000 or any(not isinstance(i,str) for i in ids):raise Problem('Select up to 1,000 services')
+    c.executemany('UPDATE services SET active=? WHERE id=?',[(int(a.get('active') is True),i) for i in ids])
    elif p=='notice':
     conf=settings(c);title=str(a['title']).strip()[:120];msg=str(a['message']).strip()[:2000]
     if not title or not msg:raise Problem('Title and message required')
@@ -349,6 +449,7 @@ class Handler(BaseHTTPRequestHandler):
      if not remote:raise Problem('Provider order ID required')
      c.execute('UPDATE orders SET status=?,remote=? WHERE id=?',(decision,remote,order['id']))
    else:raise Problem('Not found',404)
+   actor=self.session(c,admin=True);c.execute('INSERT INTO admin_audit(actor,action,detail,created) VALUES(?,?,?,?)',(actor['id'],p,str(a.get('id',''))[:100],now()))
    return {'ok':True}
 if __name__=='__main__':
  init();threading.Thread(target=telegram_worker,daemon=True).start();port=int(os.environ.get('PORT','8080'));print(f'NOTIVA listening on {port}',flush=True);ThreadingHTTPServer((os.environ.get('HOST','0.0.0.0'),port),Handler).serve_forever()
