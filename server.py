@@ -60,6 +60,8 @@ def init():
   c.execute('CREATE UNIQUE INDEX IF NOT EXISTS users_telegram_id ON users(telegram_id)')
   c.execute('CREATE TABLE IF NOT EXISTS mini_sessions(hash TEXT PRIMARY KEY)')
   c.execute('CREATE TABLE IF NOT EXISTS telegram_auth_used(hash TEXT PRIMARY KEY, expires INTEGER)')
+  c.execute('CREATE TABLE IF NOT EXISTS bot_members(tid TEXT PRIMARY KEY, code TEXT UNIQUE NOT NULL, referred_by TEXT, created INTEGER NOT NULL)')
+  c.execute('CREATE TABLE IF NOT EXISTS bot_daily(uid INTEGER REFERENCES users(id), day TEXT, amount INTEGER NOT NULL, PRIMARY KEY(uid,day))')
   c.execute('CREATE TABLE IF NOT EXISTS telegram_offsets(bot TEXT PRIMARY KEY, offset INTEGER)')
   c.execute('CREATE TABLE IF NOT EXISTS visit_counts(day TEXT PRIMARY KEY, web INTEGER DEFAULT 0, mini INTEGER DEFAULT 0)')
   c.execute('CREATE TABLE IF NOT EXISTS visitor_reports(day TEXT PRIMARY KEY)')
@@ -234,6 +236,60 @@ def tg_keyboard(ident,confirm=None):
  if confirm:return {'inline_keyboard':[[{'text':'Confirm '+confirm,'callback_data':f'dep:confirm:{confirm}:{ident}'},{'text':'Cancel','callback_data':f'dep:cancel:{ident}'}]]}
  return {'inline_keyboard':[[{'text':'Review approve','callback_data':f'dep:ask:Approved:{ident}'},{'text':'Review reject','callback_data':f'dep:ask:Rejected:{ident}'}]]}
 
+CUSTOMER_ROWS=[['Social Media Service 🛍️'],['Add Fund 💰','Refer and Earn 🤝'],['Earn Money 💸','Daily Reward 🎁'],['My Balance 💳','My Orders 📦'],['Support 🎧','My Profile 👤']]
+def tg_customer_keyboard():
+ return {'keyboard':[[{'text':label} for label in row] for row in CUSTOMER_ROWS],'resize_keyboard':True,'is_persistent':True,'input_field_placeholder':'Choose a NOTIVA option'}
+def tg_customer_app(conf,cid,text):
+ tg_api(conf,'sendMessage',chat_id=cid,text=text,reply_markup={'inline_keyboard':[[{'text':'🚀 Open NOTIVA','web_app':{'url':conf['telegram_app_url']}}]]})
+def tg_customer(conf,cid,text):
+ cmd=text.split(' ',1)[0].split('@',1)[0]; arg=text.partition(' ')[2].strip()
+ with db(True) as c:
+  current=settings(c)
+  if not current['telegram_mini_enabled'] or current['telegram_token']!=conf['telegram_token']:return
+  member=c.execute('SELECT * FROM bot_members WHERE tid=?',(cid,)).fetchone()
+  if not member:
+   ref=None
+   if cmd=='/start' and re.fullmatch(r'r_[A-Za-z0-9_-]{16}',arg):
+    r=c.execute('SELECT tid FROM bot_members WHERE code=?',(arg[2:],)).fetchone();ref=r[0] if r and r[0]!=cid else None
+   c.execute('INSERT INTO bot_members VALUES(?,?,?,?)',(cid,secrets.token_urlsafe(12),ref,now()))
+   member=c.execute('SELECT * FROM bot_members WHERE tid=?',(cid,)).fetchone()
+  u=c.execute("SELECT * FROM users WHERE telegram_id=? AND role='user'",(cid,)).fetchone()
+  if cmd in ('/start','/menu'):
+   message='✅ Welcome to NOTIVA!\nChoose an option below. Open the Mini App to sign in securely.'
+  elif cmd=='/app' or text==CUSTOMER_ROWS[0][0]:
+   message=None
+  elif text==CUSTOMER_ROWS[1][0] or cmd=='/fund':
+   message='💰 In-chat top-ups are not available yet. Telegram digital purchases require Stars. No payment has been requested.'
+  elif text==CUSTOMER_ROWS[1][1] or cmd=='/referral':
+   count=c.execute('SELECT COUNT(*) FROM bot_members WHERE referred_by=?',(cid,)).fetchone()[0]
+   code=member['code'];message=None
+  elif text==CUSTOMER_ROWS[2][0]:
+   message='💸 Earn Money\nCreate useful content, offer legitimate marketing services or refer interested customers with their permission. Referral cash payouts are not enabled. No earnings are guaranteed.'
+  elif text==CUSTOMER_ROWS[2][1] or cmd=='/reward':
+   amount=max(0,min(100,int(os.environ.get('NOTIVA_DAILY_REWARD_PAISE','0'))))
+   day=time.strftime('%Y-%m-%d',time.gmtime(now()))
+   if not amount:message='🎁 Daily rewards are not enabled yet.'
+   elif not u:message='Open the Mini App to link your account before claiming a reward.'
+   elif c.execute('INSERT OR IGNORE INTO bot_daily VALUES(?,?,?)',(u['id'],day,amount)).rowcount:
+    credit(c,u['id'],amount,'Daily promotional reward '+day);message=f'🎉 Congratulations! Promotional credit ₹{amount/100:.2f} added. Not withdrawable.'
+   else:message='🎁 Today’s reward has already been claimed. Return tomorrow (UTC).'
+  elif text==CUSTOMER_ROWS[3][0] or cmd=='/balance':
+   message=f'💳 Wallet balance: ₹{u["balance"]/100:.2f}' if u else 'Open the Mini App to link your account first.'
+  elif text==CUSTOMER_ROWS[3][1] or cmd=='/orders':
+   rows=c.execute('SELECT id,total,status FROM orders WHERE uid=? ORDER BY id DESC LIMIT 10',(u['id'],)).fetchall() if u else []
+   message='📦 Your orders\n'+('\n'.join(f'#{r["id"]} · ₹{r["total"]/100:.2f} · {r["status"]}' for r in rows) if rows else ('No orders yet.' if u else 'Open the Mini App to link your account first.'))
+  elif text==CUSTOMER_ROWS[4][0] or cmd in ('/support','/paysupport'):
+   message='🎧 NOTIVA support\n'+('Email: '+current['email']+'\n' if current['email'] else '')+('Phone: '+current['phone'] if current['phone'] else '')
+   if not current['email'] and not current['phone']:message+='Support contact is not configured yet.'
+  elif text==CUSTOMER_ROWS[4][1] or cmd=='/profile':
+   message=f'👤 Account #{u["id"]}\nName: {u["name"]}\nEmail: {u["email"] or "Not added"}' if u else 'Open the Mini App to link your account first.'
+  else:return
+ if cmd=='/referral' or text==CUSTOMER_ROWS[1][1]:
+  bot=tg_api(conf,'getMe');username=bot.get('username','') if isinstance(bot,dict) else ''
+  message=f'🤝 Your referral link: https://t.me/{username}?start=r_{code}\nNew bot starts credited to your link: {count}\nCash rewards are not enabled.' if re.fullmatch(r'[A-Za-z0-9_]{5,32}',username) else 'Referral link temporarily unavailable.'
+ if message is None:tg_customer_app(conf,cid,'🛍️ Tap below to open NOTIVA securely.');return
+ tg_api(conf,'sendMessage',chat_id=cid,text=message,reply_markup=tg_customer_keyboard())
+
 def tg_handle(conf,update):
  cb=update.get('callback_query');msg=cb.get('message',{}) if cb else update.get('message',{});chat=msg.get('chat',{});sender=(cb or msg).get('from',{});cid=str(chat.get('id',''));tid=str(sender.get('id',''))
  if chat.get('type')!='private' or cid!=tid:return
@@ -265,13 +321,11 @@ def tg_handle(conf,update):
   finally:tg_api(conf,'answerCallbackQuery',callback_query_id=cb['id'],text=answer[:190])
   return
  command=str(msg.get('text','')).split(' ',1)[0].split('@',1)[0]
- if command=='/start' and admin:
-  tg_admin_view(conf,cid,'admin');return
- if command in ('/start','/app') and conf['telegram_mini_enabled']:
-  tg_api(conf,'sendMessage',chat_id=cid,text='Open NOTIVA using your Telegram account. Your Telegram user ID is used for sign-in; phone and email are not automatically shared.',reply_markup={'inline_keyboard':[[{'text':'Open NOTIVA','web_app':{'url':conf['telegram_app_url']}}]]});return
- if not admin:return
- if command.lstrip('/') in ('admin','stats','visitors','users','orders','payments','pending','queue','services','help'):
-  tg_admin_view(conf,cid,command.lstrip('/'))
+ if admin and command.lstrip('/') in ('admin','stats','visitors','users','orders','payments','pending','queue','services','help'):
+  tg_admin_view(conf,cid,command.lstrip('/'));return
+ if conf['telegram_mini_enabled']:
+  tg_customer(conf,cid,str(msg.get('text','')))
+ elif command=='/start' and admin:tg_admin_view(conf,cid,'admin')
 
 def tg_admin_menu(conf):
  return {'inline_keyboard':[[{'text':label,'callback_data':'nav:'+key} for key,label in row] for row in [[('stats','📊 Overview'),('visitors','👀 Traffic')],[('pending','💳 Payments'),('orders','🛒 Orders')],[('users','👥 Users'),('services','📦 Services')],[('queue','🔔 Alert queue'),('help','❔ Help')]]]+[[{'text':'🌐 Web admin','url':conf['telegram_app_url'].rstrip('/')+'/admin'}]]}
