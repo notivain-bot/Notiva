@@ -23,6 +23,11 @@ def db(write=False):
  except: c.rollback(); raise
  finally:c.close()
 DEFAULT={'upi_id':'','upi_name':'NOTIVA','phone':'','email':'','qr':'','provider_url':'','provider_key':'','fx':'1','markup_percent':'20','markup_fixed':'0','banner':'Order right now 🍃','brand':'NOTIVA','subtitle':'VIP Growth Infrastructure','notices':[],'telegram_token':'','telegram_chat_id':'','google_client_id':'','google_client_secret':'','google_redirect_uri':'','contact_alerts':False,'telegram_mini_enabled':False,'telegram_controls':False,'telegram_app_url':'https://notiva.online','visitor_summary':False,'visitor_alerts':False}
+DEFAULT.update(telegram_admin_token='', stars_enabled=False, stars_pack='100', stars_credit='100')
+def admin_bot(conf):
+ return {**conf,'telegram_token':conf['telegram_admin_token'],'telegram_mini_enabled':False,'bot_role':'admin'}
+def customer_bot(conf):
+ return {**conf,'telegram_controls':False,'bot_role':'customer'}
 def settings(c,keys=None):
  if keys is None:return {**DEFAULT,**{r['key']:json.loads(r['value']) for r in c.execute('SELECT * FROM settings')}}
  keys=tuple(keys);return {**{k:DEFAULT[k] for k in keys},**{r['key']:json.loads(r['value']) for r in c.execute('SELECT * FROM settings WHERE key IN ('+','.join('?' for _ in keys)+')',keys)}}
@@ -62,6 +67,9 @@ def init():
   c.execute('CREATE TABLE IF NOT EXISTS telegram_auth_used(hash TEXT PRIMARY KEY, expires INTEGER)')
   c.execute('CREATE TABLE IF NOT EXISTS bot_members(tid TEXT PRIMARY KEY, code TEXT UNIQUE NOT NULL, referred_by TEXT, created INTEGER NOT NULL)')
   c.execute('CREATE TABLE IF NOT EXISTS bot_daily(uid INTEGER REFERENCES users(id), day TEXT, amount INTEGER NOT NULL, PRIMARY KEY(uid,day))')
+  c.execute('CREATE TABLE IF NOT EXISTS browser_links(hash TEXT PRIMARY KEY, uid INTEGER REFERENCES users(id), expires INTEGER)')
+  c.execute('CREATE TABLE IF NOT EXISTS star_invoices(payload TEXT PRIMARY KEY, uid INTEGER REFERENCES users(id), tid TEXT, bot TEXT, stars INTEGER, amount INTEGER, expires INTEGER, charge TEXT UNIQUE, paid INTEGER)')
+  if 'pre_id' not in {r['name'] for r in c.execute('PRAGMA table_info(star_invoices)')}:c.execute('ALTER TABLE star_invoices ADD COLUMN pre_id TEXT')
   c.execute('CREATE TABLE IF NOT EXISTS telegram_offsets(bot TEXT PRIMARY KEY, offset INTEGER)')
   c.execute('CREATE TABLE IF NOT EXISTS visit_counts(day TEXT PRIMARY KEY, web INTEGER DEFAULT 0, mini INTEGER DEFAULT 0)')
   c.execute('CREATE TABLE IF NOT EXISTS visitor_reports(day TEXT PRIMARY KEY)')
@@ -119,11 +127,11 @@ def payment_proof(value):
  return 'data:image/'+kind+';base64,'+base64.b64encode(raw).decode(),hashlib.sha256(raw).hexdigest()
 def enqueue(c,message,deposit_id=None):
  conf=settings(c)
- if conf['telegram_token'] and conf['telegram_chat_id']:
+ if re.fullmatch(r'[1-9][0-9]{0,19}',conf['telegram_chat_id']):
   c.execute('INSERT INTO telegram_outbox(message,deposit_id,next_try) VALUES(?,?,?)',(message[:1000],deposit_id,now()))
 def telegram_send(conf,message,proof=None):
  token=conf['telegram_token'];chat=conf['telegram_chat_id']
- if not token or not chat:raise Problem('Configure bot token and chat ID first')
+ if not token or not re.fullmatch(r'[1-9][0-9]{0,19}',chat):raise Problem('Configure admin bot token and private chat ID first')
  conn=http.client.HTTPSConnection('api.telegram.org',timeout=12)
  try:
   if proof:
@@ -139,8 +147,8 @@ def telegram_send(conf,message,proof=None):
  finally:conn.close()
 def deliver_one():
  with db() as c:
-  conf=settings(c)
-  if not conf['telegram_token'] or not conf['telegram_chat_id']:return False
+  conf=admin_bot(settings(c))
+  if not conf['telegram_token'] or not re.fullmatch(r'[1-9][0-9]{0,19}',conf['telegram_chat_id']):return False
   row=c.execute('SELECT * FROM telegram_outbox WHERE sent IS NULL AND next_try<=? AND attempts<12 ORDER BY id LIMIT 1',(now(),)).fetchone()
   if not row:return False
   proof=None
@@ -183,7 +191,18 @@ def google_account(c,identity,link_session):
  linked=c.execute('SELECT * FROM users WHERE google_sub=?',(sub,)).fetchone()
  if link_session:
   u=c.execute('SELECT u.* FROM users u JOIN sessions s ON s.uid=u.id WHERE s.hash=? AND s.expires>?',(link_session,now())).fetchone()
-  if not u or u['role']!='user' or (u['email'] is not None and u['email']!=email) or (linked and linked['id']!=u['id']) or (u['google_sub'] and u['google_sub']!=sub):raise Problem('Use the matching email and sign in again before linking Google',403)
+  if not u or u['role']!='user' or (u['email'] is not None and u['email']!=email) or (u['google_sub'] and u['google_sub']!=sub):raise Problem('Use the matching email and sign in again before linking Google',403)
+  if linked and linked['id']!=u['id']:
+   if not u['telegram_id'] or u['email'] is not None or u['google_sub'] or linked['role']!='user' or linked['telegram_id']:raise Problem('Accounts cannot be merged automatically; contact support',409)
+   source,target=u['id'],linked['id']
+   if c.execute("SELECT 1 FROM orders WHERE uid=? AND status IN ('Submitting','Needs review')",(source,)).fetchone():raise Problem('Resolve pending orders before syncing',409)
+   if c.execute('SELECT 1 FROM bot_daily a JOIN bot_daily b ON a.day=b.day WHERE a.uid=? AND b.uid=?',(source,target)).fetchone():raise Problem('Overlapping daily rewards; contact support',409)
+   if c.execute('SELECT 1 FROM orders a JOIN orders b ON a.request_id=b.request_id WHERE a.uid=? AND b.uid=?',(source,target)).fetchone():raise Problem('Order conflict; contact support',409)
+   c.execute('UPDATE users SET telegram_id=NULL,telegram_username=NULL WHERE id=?',(source,));c.execute('UPDATE users SET telegram_id=?,telegram_username=?,username_consent=? WHERE id=?',(u['telegram_id'],u['telegram_username'],u['username_consent'],target))
+   for table in ('orders','deposits','ledger','bot_daily','star_invoices'):
+    c.execute(f'UPDATE {table} SET uid=? WHERE uid=?',(target,source))
+   c.execute('INSERT OR IGNORE INTO notice_reads SELECT ?,notice_id FROM notice_reads WHERE uid=?',(target,source));c.execute('DELETE FROM notice_reads WHERE uid=?',(source,))
+   c.execute('UPDATE users SET balance=balance+? WHERE id=?',(u['balance'],target));c.execute('DELETE FROM mini_sessions WHERE hash IN (SELECT hash FROM sessions WHERE uid=?)',(source,));c.execute('DELETE FROM sessions WHERE uid=?',(source,));c.execute('DELETE FROM browser_links WHERE uid=?',(source,));c.execute('DELETE FROM users WHERE id=?',(source,));u=c.execute('SELECT * FROM users WHERE id=?',(target,)).fetchone()
   
   if c.execute('SELECT 1 FROM users WHERE email=? AND id<>?',(email,u['id'])).fetchone():raise Problem('Email belongs to another account; contact support',409)
   c.execute('UPDATE users SET google_sub=?,email=? WHERE id=?',(sub,email,u['id']));uid=u['id'];kind='Google linked'
@@ -236,12 +255,12 @@ def tg_keyboard(ident,confirm=None):
  if confirm:return {'inline_keyboard':[[{'text':'Confirm '+confirm,'callback_data':f'dep:confirm:{confirm}:{ident}'},{'text':'Cancel','callback_data':f'dep:cancel:{ident}'}]]}
  return {'inline_keyboard':[[{'text':'Review approve','callback_data':f'dep:ask:Approved:{ident}'},{'text':'Review reject','callback_data':f'dep:ask:Rejected:{ident}'}]]}
 
-CUSTOMER_ROWS=[['Social Media Service 🛍️'],['Add Fund 💰','Refer and Earn 🤝'],['Earn Money 💸','Daily Reward 🎁'],['My Balance 💳','My Orders 📦'],['Support 🎧','My Profile 👤']]
+CUSTOMER_ROWS=[['Social Media Service 🛍️'],['Add Fund 💰','Refer and Earn 🤝'],['Earn Money 💸','Daily Reward 🎁'],['My Balance 💳','My Orders 📦'],['Support 🎧','My Profile 👤'],['🔗 Sync Gmail / browser']]
 def tg_customer_keyboard():
  return {'keyboard':[[{'text':label} for label in row] for row in CUSTOMER_ROWS],'resize_keyboard':True,'is_persistent':True,'input_field_placeholder':'Choose a NOTIVA option'}
 def tg_customer_app(conf,cid,text):
  tg_api(conf,'sendMessage',chat_id=cid,text=text,reply_markup={'inline_keyboard':[[{'text':'🚀 Open NOTIVA','web_app':{'url':conf['telegram_app_url']}}]]})
-def tg_customer(conf,cid,text):
+def tg_customer(conf,cid,text,sender=None):
  cmd=text.split(' ',1)[0].split('@',1)[0]; arg=text.partition(' ')[2].strip()
  with db(True) as c:
   current=settings(c)
@@ -254,12 +273,21 @@ def tg_customer(conf,cid,text):
    c.execute('INSERT INTO bot_members VALUES(?,?,?,?)',(cid,secrets.token_urlsafe(12),ref,now()))
    member=c.execute('SELECT * FROM bot_members WHERE tid=?',(cid,)).fetchone()
   u=c.execute("SELECT * FROM users WHERE telegram_id=? AND role='user'",(cid,)).fetchone()
+  first=False
+  if not u and sender and (cmd in ('/start','/menu','/app','/fund','/referral','/reward','/balance','/orders','/support','/paysupport','/profile','/sync') or any(text in row for row in CUSTOMER_ROWS)) and str(sender.get('id'))==cid and not sender.get('is_bot'):
+   name=(' '.join(str(sender.get(k) or '') for k in ('first_name','last_name')).strip() or 'Telegram customer')[:80]
+   uid=c.execute('INSERT INTO users(name,password,created,telegram_id) VALUES(?,?,?,?)',(name,password(secrets.token_urlsafe(48)),now(),cid)).lastrowid
+   u=c.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone();first=True;login_alert(c,u,'New Telegram account')
   if cmd in ('/start','/menu'):
-   message='✅ Welcome to NOTIVA!\nChoose an option below. Open the Mini App to sign in securely.'
+   name=u['name'] if u else 'customer'
+   message=(f'🎉 Congratulations, {name}! Your NOTIVA account is ready.' if first else f'✨ Welcome back, {name}!')+'\n━━━━━━━━━━━━━━━━━━\nChoose a service below. Your wallet is synced.'
   elif cmd=='/app' or text==CUSTOMER_ROWS[0][0]:
    message=None
   elif text==CUSTOMER_ROWS[1][0] or cmd=='/fund':
-   message='💰 In-chat top-ups are not available yet. Telegram digital purchases require Stars. No payment has been requested.'
+   if u and current['stars_enabled']:
+    stars=int(current['stars_pack']);amount=cents(current['stars_credit']);payload=secrets.token_urlsafe(24)
+    c.execute('INSERT INTO star_invoices(payload,uid,tid,bot,stars,amount,expires) VALUES(?,?,?,?,?,?,?)',(payload,u['id'],cid,current['telegram_token'].split(':')[0],stars,amount,now()+86400));message=None
+   else:message='💰 Stars top-ups are not enabled yet. No payment has been requested.'
   elif text==CUSTOMER_ROWS[1][1] or cmd=='/referral':
    count=c.execute('SELECT COUNT(*) FROM bot_members WHERE referred_by=?',(cid,)).fetchone()[0]
    code=member['code'];message=None
@@ -281,19 +309,51 @@ def tg_customer(conf,cid,text):
   elif text==CUSTOMER_ROWS[4][0] or cmd in ('/support','/paysupport'):
    message='🎧 NOTIVA support\n'+('Email: '+current['email']+'\n' if current['email'] else '')+('Phone: '+current['phone'] if current['phone'] else '')
    if not current['email'] and not current['phone']:message+='Support contact is not configured yet.'
+  elif text==CUSTOMER_ROWS[5][0] or cmd=='/sync':
+   if not u:message='Open NOTIVA first.'
+   else:
+    browser_code=secrets.token_urlsafe(32);c.execute('DELETE FROM browser_links WHERE expires<=?',(now(),));c.execute('INSERT INTO browser_links VALUES(?,?,?)',(tokenhash(browser_code),u['id'],now()+300));message=None
   elif text==CUSTOMER_ROWS[4][1] or cmd=='/profile':
    message=f'👤 Account #{u["id"]}\nName: {u["name"]}\nEmail: {u["email"] or "Not added"}' if u else 'Open the Mini App to link your account first.'
   else:return
  if cmd=='/referral' or text==CUSTOMER_ROWS[1][1]:
   bot=tg_api(conf,'getMe');username=bot.get('username','') if isinstance(bot,dict) else ''
   message=f'🤝 Your referral link: https://t.me/{username}?start=r_{code}\nNew bot starts credited to your link: {count}\nCash rewards are not enabled.' if re.fullmatch(r'[A-Za-z0-9_]{5,32}',username) else 'Referral link temporarily unavailable.'
+ if 'payload' in locals():
+  tg_api(conf,'sendInvoice',chat_id=cid,title='NOTIVA service credit',description=f'₹{amount/100:.2f} non-withdrawable service credit in your shared wallet. No cash transfer.',payload=payload,currency='XTR',start_parameter='notiva-credit',prices=[{'label':'Service credit','amount':stars}]);return
+ if 'browser_code' in locals():
+  tg_api(conf,'sendMessage',chat_id=cid,text='Open in your browser to securely access your same account and link Google. This private link expires in 5 minutes. Never forward it.',reply_markup={'inline_keyboard':[[{'text':'🔗 Sync account in browser','url':conf['telegram_app_url'].rstrip('/')+'/#sync='+browser_code}]]});return
  if message is None:tg_customer_app(conf,cid,'🛍️ Tap below to open NOTIVA securely.');return
  tg_api(conf,'sendMessage',chat_id=cid,text=message,reply_markup=tg_customer_keyboard())
 
+def star_payment(conf,update):
+ pre=update.get('pre_checkout_query');msg=update.get('message',{});paid=msg.get('successful_payment')
+ if not pre and not paid:return False
+ if conf.get('bot_role')!='customer':return True
+ item=pre or paid;tid=str((pre or msg).get('from',{}).get('id',''));payload=item.get('invoice_payload','');bot=conf['telegram_token'].split(':')[0]
+ with db(True) as c:
+  current=settings(c);row=c.execute('SELECT * FROM star_invoices WHERE payload=?',(payload,)).fetchone()
+  valid=bool(row and row['tid']==tid and row['bot']==bot and item.get('currency')=='XTR' and item.get('total_amount')==row['stars'] and current['telegram_token'].split(':')[0]==bot)
+  if pre:
+   ok=valid and row['paid'] is None and row['expires']>=now() and current['stars_enabled'] and row['pre_id'] in (None,pre['id'])
+   if ok:c.execute('UPDATE star_invoices SET pre_id=? WHERE payload=?',(pre['id'],payload))
+  elif valid and row['paid'] is None:
+   charge=item.get('telegram_payment_charge_id','')
+   if not charge or c.execute('SELECT 1 FROM star_invoices WHERE charge=?',(charge,)).fetchone():return True
+   c.execute('UPDATE star_invoices SET charge=?,paid=? WHERE payload=?',(charge,now(),payload));credit(c,row['uid'],row['amount'],'Telegram Stars service credit '+charge);enqueue(c,f'⭐ Stars payment received • User #{row["uid"]} • {row["stars"]} XTR • Credit ₹{row["amount"]/100:.2f}')
+  elif not pre:return True
+ if pre:
+  args={'pre_checkout_query_id':pre['id'],'ok':bool(ok)}
+  if not ok:args['error_message']='Invoice expired or unavailable. Open Add Fund again.'
+  tg_api(conf,'answerPreCheckoutQuery',**args)
+ else:tg_api(conf,'sendMessage',chat_id=tid,text=f'🎉 Payment received! ₹{row["amount"]/100:.2f} service credit added to your shared wallet.')
+ return True
+
 def tg_handle(conf,update):
+ if star_payment(conf,update):return
  cb=update.get('callback_query');msg=cb.get('message',{}) if cb else update.get('message',{});chat=msg.get('chat',{});sender=(cb or msg).get('from',{});cid=str(chat.get('id',''));tid=str(sender.get('id',''))
  if chat.get('type')!='private' or cid!=tid:return
- admin=conf['telegram_controls'] and cid==conf['telegram_chat_id'] and re.fullmatch(r'[1-9][0-9]{0,19}',cid)
+ admin=conf.get('bot_role')=='admin' and conf['telegram_controls'] and cid==conf['telegram_chat_id'] and re.fullmatch(r'[1-9][0-9]{0,19}',cid)
  if cb:
   if not admin:
    tg_api(conf,'answerCallbackQuery',callback_query_id=cb['id'],text='Admin only');return
@@ -314,17 +374,18 @@ def tg_handle(conf,update):
     else:
      with db(True) as c:
       current=settings(c)
-      if not current['telegram_controls'] or current['telegram_chat_id']!=cid or current['telegram_token']!=conf['telegram_token']:raise Problem('Admin access revoked',403)
+      if not current['telegram_controls'] or current['telegram_chat_id']!=cid or current['telegram_admin_token']!=conf['telegram_token']:raise Problem('Admin access revoked',403)
       actor=c.execute("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").fetchone()[0];deposit_decision(c,ident,decision,actor,'telegram-deposit:'+cid)
      answer=decision+' successfully';tg_api(conf,'editMessageReplyMarkup',chat_id=cid,message_id=msg['message_id'],reply_markup={'inline_keyboard':[]})
   except Problem as e:answer=str(e)
   finally:tg_api(conf,'answerCallbackQuery',callback_query_id=cb['id'],text=answer[:190])
   return
  command=str(msg.get('text','')).split(' ',1)[0].split('@',1)[0]
+ if admin and command=='/start':tg_admin_view(conf,cid,'admin');return
  if admin and command.lstrip('/') in ('admin','stats','visitors','users','orders','payments','pending','queue','services','help'):
   tg_admin_view(conf,cid,command.lstrip('/'));return
  if conf['telegram_mini_enabled']:
-  tg_customer(conf,cid,str(msg.get('text','')))
+  tg_customer(conf,cid,str(msg.get('text','')),sender)
  elif command=='/start' and admin:tg_admin_view(conf,cid,'admin')
 
 def tg_admin_menu(conf):
@@ -333,7 +394,7 @@ def tg_admin_menu(conf):
 def tg_admin_view(conf,cid,view):
  with db() as c:
   current=settings(c)
-  if not current['telegram_controls'] or current['telegram_chat_id']!=cid or current['telegram_token']!=conf['telegram_token']:raise Problem('Admin access revoked',403)
+  if not current['telegram_controls'] or current['telegram_chat_id']!=cid or current['telegram_admin_token']!=conf['telegram_token']:raise Problem('Admin access revoked',403)
   v=tg_stats(c);rows=[];msg=tg_summary(v)
   if view in ('payments','pending'):rows=[dict(r) for r in c.execute("SELECT id,uid,amount,utr FROM deposits WHERE status='Pending' ORDER BY id DESC LIMIT 10")];msg='💳 Pending payments: '+str(v['pending'])+' · showing up to 10. Verify bank credit before approval.'
   elif view=='orders':rows=[dict(r) for r in c.execute('SELECT id,uid,total,status FROM orders ORDER BY id DESC LIMIT 10')];msg='🛒 Recent orders · showing up to 10'
@@ -345,17 +406,19 @@ def tg_admin_view(conf,cid,view):
   if view in ('payments','pending'):tg_api(conf,'sendMessage',chat_id=cid,text=f'Deposit #{r["id"]} · User #{r["uid"]} · ₹{r["amount"]/100:.2f}\nUTR: {r["utr"] or "See admin proof"}',reply_markup=tg_keyboard(r['id']))
   else:tg_api(conf,'sendMessage',chat_id=cid,text=f'Order #{r["id"]} · User #{r["uid"]} · ₹{r["total"]/100:.2f} · {r["status"]}')
 
-def tg_poll():
+def tg_poll(role):
  while True:
   try:
    with db() as c:
-    conf=settings(c);bot=tokenhash(conf['telegram_token']);r=c.execute('SELECT offset FROM telegram_offsets WHERE bot=?',(bot,)).fetchone();offset=r[0] if r else 0
+    raw=settings(c);conf=admin_bot(raw) if role=='admin' else customer_bot(raw);bot=tokenhash(conf['telegram_token']);r=c.execute('SELECT offset FROM telegram_offsets WHERE bot=?',(bot,)).fetchone();offset=r[0] if r else 0
    if not conf['telegram_token'] or not (conf['telegram_controls'] or conf['telegram_mini_enabled']):time.sleep(5);continue
-   updates=tg_api(conf,'getUpdates',offset=offset,timeout=15,allowed_updates=['message','callback_query'])
+   updates=tg_api(conf,'getUpdates',offset=offset,timeout=15,allowed_updates=['message','callback_query','pre_checkout_query'])
    for u in updates:
     # Advance after processing; deposit transitions are idempotent.
     try:tg_handle(conf,u)
-    except Exception as e:print('Telegram command failed:',type(e).__name__,flush=True)
+    except Exception as e:
+     print('Telegram command failed:',type(e).__name__,flush=True)
+     if u.get('message',{}).get('successful_payment'):raise
     with db(True) as c:c.execute('INSERT INTO telegram_offsets VALUES(?,?) ON CONFLICT(bot) DO UPDATE SET offset=excluded.offset',(bot,int(u['update_id'])+1))
    time.sleep(1)
   except Exception as e:print('Telegram polling unavailable:',type(e).__name__,flush=True);time.sleep(15)
@@ -363,7 +426,7 @@ def tg_poll():
 def visitor_report():
  with db(True) as c:
   conf=settings(c)
-  if not conf['visitor_summary'] or not conf['telegram_token'] or not conf['telegram_chat_id']:return
+  if not conf['visitor_summary'] or not conf['telegram_chat_id']:return
   yesterday=time.strftime('%Y-%m-%d',time.gmtime(now()-86400));r=c.execute('SELECT * FROM visit_counts WHERE day=?',(yesterday,)).fetchone()
   if r and c.execute('INSERT OR IGNORE INTO visitor_reports VALUES(?)',(yesterday,)).rowcount:enqueue(c,f'📊 NOTIVA visitor report · {yesterday} UTC\nWebsite opens: {r["web"]}\nMini App opens: {r["mini"]}\nCounts, not unique people.')
   c.execute('DELETE FROM visit_counts WHERE day<?',(time.strftime('%Y-%m-%d',time.gmtime(now()-90*86400)),))
@@ -434,12 +497,25 @@ class Handler(BaseHTTPRequestHandler):
     day=time.strftime('%Y-%m-%d',time.gmtime());u=self.session(c,False);col='mini' if a.get('mini') is True and u and u['telegram_id'] else 'web'
     c.execute(f'INSERT INTO visit_counts(day,{col}) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET {col}={col}+1',(day,))
     conf=settings(c)
-    if conf['visitor_alerts'] and conf['telegram_token'] and re.fullmatch(r'[1-9][0-9]{0,19}',conf['telegram_chat_id']):
+    if conf['visitor_alerts'] and re.fullmatch(r'[1-9][0-9]{0,19}',conf['telegram_chat_id']):
      minute=now()//60;c.execute('DELETE FROM visit_alert_windows WHERE minute<?',(minute-2,));c.execute('INSERT OR IGNORE INTO visit_alert_windows(minute) VALUES(?)',(minute,))
      if c.execute("SELECT COUNT(*) FROM telegram_outbox WHERE sent IS NULL AND attempts<12 AND message LIKE '👀 NOTIVA • Page opened%'").fetchone()[0]<100 and c.execute('UPDATE visit_alert_windows SET sent=sent+1 WHERE minute=? AND sent<5',(minute,)).rowcount:
       source=a.get('source');source=source if source in ('Search engine','Social referral','Direct / unknown','Other referral') else 'Direct / unknown'
       enqueue(c,f'👀 NOTIVA • Page opened\nChannel: {"Telegram Mini App" if col=="mini" else "Website"}\nReported source: {source}\nNo visitor identity collected. Live alerts limited to 5/min; all accepted opens counted.')
    return {'ok':True}
+  if m=='POST' and p=='browser-sync':
+   if self.headers.get('X-Notiva-Mini')=='1':raise Problem('Open your sync link in a regular browser',403)
+   code=str(a.get('code',''))
+   if not re.fullmatch(r'[A-Za-z0-9_-]{43}',code):raise Problem('Invalid sync link')
+   with db(True) as c:
+    row=c.execute('SELECT * FROM browser_links WHERE hash=? AND expires>?',(tokenhash(code),now())).fetchone()
+    if not row:raise Problem('Sync link expired or already used',403)
+    current=self.session(c,False)
+    if current and current['id']!=row['uid']:raise Problem('Sign out of the other account before syncing',409)
+    u=c.execute('SELECT * FROM users WHERE id=? AND role="user"',(row['uid'],)).fetchone()
+    if not u:raise Problem('Account unavailable',403)
+    c.execute('DELETE FROM browser_links WHERE hash=?',(tokenhash(code),));t=secrets.token_hex(32);c.execute('INSERT INTO sessions VALUES(?,?,?)',(tokenhash(t),u['id'],now()+604800));login_alert(c,u,'Browser synced')
+   self.reply({'user':self.publicuser(u)},cookie=self.cookie(t,604800));return
   if m=='POST' and p=='telegram-login':
    with db(True) as c:
     conf=settings(c)
@@ -461,8 +537,9 @@ class Handler(BaseHTTPRequestHandler):
     signed_user=json.loads(dict(urllib.parse.parse_qsl(a['init_data']))['user']);username=str(signed_user.get('username') or '')
     c.execute('UPDATE users SET telegram_username=? WHERE id=?',(username if re.fullmatch(r'[A-Za-z0-9_]{1,32}',username) else None,uid))
     u=c.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone();login_alert(c,u,kind);t=secrets.token_hex(32);c.execute('INSERT INTO sessions VALUES(?,?,?)',(tokenhash(t),uid,now()+604800));c.execute('INSERT INTO mini_sessions VALUES(?)',(tokenhash(t),))
-   self.reply({'user':self.publicuser(u)},cookie=self.cookie(t,604800));return
+   self.reply({'user':self.publicuser(u),'new_account':kind=='New Telegram account'},cookie=self.cookie(t,604800));return
   if m=='POST' and p=='google-start':
+   if self.headers.get('X-Notiva-Mini')=='1':raise Problem('Use Sync Gmail / browser in the Telegram bot',403)
    with LOCK:
     k='google:'+self.client_address[0];recent=[t for t in LIMITS.get(k,[]) if t>now()-60];LIMITS[k]=recent+[now()]
     if len(recent)>=20:raise Problem('Too many Google sign-in attempts; try later',429)
@@ -593,7 +670,7 @@ class Handler(BaseHTTPRequestHandler):
  def admin(self,m,p,a):
   if m=='POST' and p=='reveal-secret':
    key=a.get('key')
-   if key not in ('provider_key','telegram_token','google_client_secret'):raise Problem('Unknown secret')
+   if key not in ('provider_key','telegram_token','telegram_admin_token','google_client_secret'):raise Problem('Unknown secret')
    with db() as c:actor=self.session(c,admin=True)
    with LOCK:
     k='reveal:'+str(actor['id']);recent=[t for t in LIMITS.get(k,[]) if t>now()-300]
@@ -605,7 +682,8 @@ class Handler(BaseHTTPRequestHandler):
     self.session(c,admin=True);value=settings(c)[key];c.execute('INSERT INTO admin_audit(actor,action,detail,created) VALUES(?,?,?,?)',(actor['id'],'reveal-secret',key,now()))
    return {'value':value}
   if m=='POST' and p=='telegram-commands':
-   with db() as c:conf=settings(c)
+   with db() as c:conf=admin_bot(settings(c))
+   if not conf['telegram_token']:raise Problem('Configure the separate admin bot token first')
    if not conf['telegram_controls'] or not re.fullmatch(r'[1-9][0-9]{0,19}',conf['telegram_chat_id']):raise Problem('Enable private admin bot controls first')
    try:
     tg_api(conf,'setMyCommands',scope={'type':'chat','chat_id':int(conf['telegram_chat_id'])},commands=[{'command':k,'description':v} for k,v in [('admin','Admin dashboard'),('stats','Business stats'),('visitors','Traffic'),('users','Customer totals'),('pending','Pending payments'),('orders','Recent orders'),('queue','Delivery queue'),('services','Catalog summary'),('help','Admin help')]])
@@ -622,12 +700,14 @@ class Handler(BaseHTTPRequestHandler):
    return {'ok':True}
   if m=='GET' and p=='dashboard':
    with db() as c:
-    conf=settings(c);conf['secret_status']={k:bool(conf[k]) for k in ('provider_key','telegram_token','google_client_secret')};conf['provider_key']='' ;conf['key_configured']=bool(settings(c)['provider_key']);conf['telegram_configured']=bool(conf['telegram_token'] and conf['telegram_chat_id']);conf['telegram_token']='';conf['google_configured']=google_config(conf);conf['google_client_secret']='';return {'config':conf,'services':catalog(c,True),'users':[dict(r) for r in c.execute('SELECT id,name,email,phone,role,balance,created,telegram_id,telegram_username FROM users ORDER BY id DESC')],'orders':[dict(r) for r in c.execute('SELECT o.*,u.email FROM orders o JOIN users u ON u.id=o.uid ORDER BY o.id DESC LIMIT 500')],'deposits':[dict(r) for r in c.execute('SELECT d.id,d.uid,d.amount,d.utr,d.status,d.created,(d.proof IS NOT NULL) AS has_proof,u.email FROM deposits d JOIN users u ON u.id=d.uid ORDER BY d.id DESC LIMIT 500')]}
+    conf=settings(c);conf['secret_status']={k:bool(conf[k]) for k in ('provider_key','telegram_token','telegram_admin_token','google_client_secret')};conf['provider_key']='' ;conf['key_configured']=bool(settings(c)['provider_key']);conf['telegram_configured']=bool(conf['telegram_admin_token'] and conf['telegram_chat_id']);conf['telegram_token']='';conf['telegram_admin_token']='';conf['google_configured']=google_config(conf);conf['google_client_secret']='';return {'config':conf,'services':catalog(c,True),'users':[dict(r) for r in c.execute('SELECT id,name,email,phone,role,balance,created,telegram_id,telegram_username FROM users ORDER BY id DESC')],'orders':[dict(r) for r in c.execute('SELECT o.*,u.email FROM orders o JOIN users u ON u.id=o.uid ORDER BY o.id DESC LIMIT 500')],'deposits':[dict(r) for r in c.execute('SELECT d.id,d.uid,d.amount,d.utr,d.status,d.created,(d.proof IS NOT NULL) AS has_proof,u.email FROM deposits d JOIN users u ON u.id=d.uid ORDER BY d.id DESC LIMIT 500')]}
   if m=='GET' and p.startswith('proof/'):
    with db() as c:
     d=c.execute('SELECT proof FROM deposits WHERE id=?',(int(p.split('/')[1]),)).fetchone()
     if not d or not d['proof']:raise Problem('Screenshot not found',404)
     return {'proof':d['proof']}
+  if m=='GET' and p=='stars-history':
+   with db() as c:return {'payments':[dict(r) for r in c.execute('SELECT uid,tid,stars,amount,charge,paid FROM star_invoices WHERE paid IS NOT NULL ORDER BY paid DESC LIMIT 200')]}
   if m=='GET' and p=='telegram-status':
    with db() as c:return {'pending':c.execute('SELECT COUNT(*) FROM telegram_outbox WHERE sent IS NULL AND attempts<12').fetchone()[0],'failed':c.execute('SELECT COUNT(*) FROM telegram_outbox WHERE sent IS NULL AND attempts>=12').fetchone()[0],'sent':c.execute('SELECT COUNT(*) FROM telegram_outbox WHERE sent IS NOT NULL').fetchone()[0]}
   if m=='POST' and p=='provider-balance':
@@ -638,7 +718,7 @@ class Handler(BaseHTTPRequestHandler):
   if m=='GET' and p=='audit':
    with db() as c:return {'rows':[dict(r) for r in c.execute('SELECT * FROM admin_audit ORDER BY id DESC LIMIT 200')]}
   if m=='POST' and p=='telegram-test':
-   with db() as c:conf=settings(c)
+   with db() as c:conf=admin_bot(settings(c))
    try:telegram_send(conf,'✅ NOTIVA • Telegram alerts connected.')
    except Exception:raise Problem('Telegram test failed. Check token, chat ID and bot permissions.',502)
    return {'ok':True}
@@ -681,13 +761,30 @@ class Handler(BaseHTTPRequestHandler):
       u=urllib.parse.urlsplit(val)
       if u.scheme!='https' or not u.hostname or u.username or u.password or u.query or u.fragment or u.path!='/auth/google/callback':raise Problem('Use your HTTPS site URL followed by /auth/google/callback')
      put(c,k,val)
-    if a.get('telegram_clear') is True:put(c,'telegram_token','');put(c,'telegram_chat_id','');put(c,'telegram_controls',False);put(c,'telegram_mini_enabled',False);put(c,'visitor_summary',False);put(c,'visitor_alerts',False)
+    if a.get('telegram_clear') is True:put(c,'telegram_admin_token','');put(c,'stars_enabled',False);put(c,'telegram_token','');put(c,'telegram_chat_id','');put(c,'telegram_controls',False);put(c,'telegram_mini_enabled',False);put(c,'visitor_summary',False);put(c,'visitor_alerts',False)
     else:
      token=str(a.get('telegram_token','')).strip();chat=str(a.get('telegram_chat_id',old['telegram_chat_id'])).strip()
      if token and not re.fullmatch(r'[0-9]{5,20}:[A-Za-z0-9_-]{20,100}',token):raise Problem('Invalid Telegram bot token format')
      if chat and not re.fullmatch(r'-?[0-9]{1,20}',chat):raise Problem('Use a numeric Telegram chat ID')
-     if token:put(c,'telegram_token',token)
+     if token:
+      if old['telegram_token'] and token.split(':')[0]!=old['telegram_token'].split(':')[0] and c.execute('SELECT 1 FROM star_invoices WHERE paid IS NULL AND expires>? LIMIT 1',(now(),)).fetchone():raise Problem('Resolve open Stars invoices before switching customer bots')
+      put(c,'telegram_token',token)
      put(c,'telegram_chat_id',chat)
+    if 'telegram_admin_token' in a and str(a['telegram_admin_token']).strip():
+     admin_token=str(a['telegram_admin_token']).strip()
+     if not re.fullmatch(r'[0-9]{5,20}:[A-Za-z0-9_-]{20,100}',admin_token):raise Problem('Invalid admin bot token')
+     put(c,'telegram_admin_token',admin_token)
+    if a.get('admin_bot_clear') is True:put(c,'telegram_admin_token','');put(c,'stars_enabled',False)
+    current=settings(c)
+    if current['telegram_admin_token'] and current['telegram_admin_token'].split(':')[0]==current['telegram_token'].split(':')[0]:raise Problem('Customer and admin bots must be different bots')
+    if 'stars_enabled' in a:put(c,'stars_enabled',a['stars_enabled'] is True)
+    if 'stars_pack' in a:
+     n=decimalval(a['stars_pack'],1,10000)
+     if n!=int(n):raise Problem('Stars must be a whole number')
+     put(c,'stars_pack',str(int(n)))
+    if 'stars_credit' in a:put(c,'stars_credit',str(decimalval(a['stars_credit'],10,100000)))
+    if settings(c)['stars_enabled'] and not (settings(c)['telegram_admin_token'] and settings(c)['telegram_chat_id']):raise Problem('Configure admin alerts before enabling Stars')
+    if settings(c)['telegram_admin_token'] and not re.fullmatch(r'[1-9][0-9]{0,19}',settings(c)['telegram_chat_id']):raise Problem('Admin bot requires your private numeric chat ID')
     if settings(c)['telegram_controls'] and not re.fullmatch(r'[1-9][0-9]{0,19}',settings(c)['telegram_chat_id']):raise Problem('Bot controls require your private numeric Telegram user/chat ID')
     if 'upi_id' in a:
      val=str(a['upi_id']).strip()
@@ -744,4 +841,4 @@ class Handler(BaseHTTPRequestHandler):
    actor=self.session(c,admin=True);c.execute('INSERT INTO admin_audit(actor,action,detail,created) VALUES(?,?,?,?)',(actor['id'],p,str(a.get('id',''))[:100],now()))
    return {'ok':True}
 if __name__=='__main__':
- init();threading.Thread(target=telegram_worker,daemon=True).start();threading.Thread(target=tg_poll,daemon=True).start();port=int(os.environ.get('PORT','8080'));print(f'NOTIVA listening on {port}',flush=True);ThreadingHTTPServer((os.environ.get('HOST','0.0.0.0'),port),Handler).serve_forever()
+ init();threading.Thread(target=telegram_worker,daemon=True).start();threading.Thread(target=tg_poll,args=('customer',),daemon=True).start();threading.Thread(target=tg_poll,args=('admin',),daemon=True).start();port=int(os.environ.get('PORT','8080'));print(f'NOTIVA listening on {port}',flush=True);ThreadingHTTPServer((os.environ.get('HOST','0.0.0.0'),port),Handler).serve_forever()
