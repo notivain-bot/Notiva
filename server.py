@@ -23,7 +23,7 @@ def db(write=False):
  except: c.rollback(); raise
  finally:c.close()
 DEFAULT={'upi_id':'','upi_name':'NOTIVA','phone':'','email':'','qr':'','provider_url':'','provider_key':'','fx':'1','markup_percent':'20','markup_fixed':'0','banner':'Order right now 🍃','brand':'NOTIVA','subtitle':'VIP Growth Infrastructure','notices':[],'telegram_token':'','telegram_chat_id':'','google_client_id':'','google_client_secret':'','google_redirect_uri':'','contact_alerts':False,'telegram_mini_enabled':False,'telegram_controls':False,'telegram_app_url':'https://notiva.online','visitor_summary':False,'visitor_alerts':False}
-DEFAULT.update(telegram_admin_token='', stars_enabled=False, stars_pack='100', stars_credit='100')
+DEFAULT.update(telegram_admin_token='', stars_enabled=False, stars_pack='100', stars_credit='100', payment_presets='10,50,100,500', payment_note='')
 def admin_bot(conf):
  return {**conf,'telegram_token':conf['telegram_admin_token'],'telegram_mini_enabled':False,'bot_role':'admin'}
 def customer_bot(conf):
@@ -256,9 +256,9 @@ def tg_keyboard(ident,confirm=None):
  if confirm:return {'inline_keyboard':[[{'text':'Confirm '+confirm,'callback_data':f'dep:confirm:{confirm}:{ident}'},{'text':'Cancel','callback_data':f'dep:cancel:{ident}'}]]}
  return {'inline_keyboard':[[{'text':'Review approve','callback_data':f'dep:ask:Approved:{ident}'},{'text':'Review reject','callback_data':f'dep:ask:Rejected:{ident}'}]]}
 
-CUSTOMER_ROWS=[['🛍️ Social Media Services'],['💳 My Balance','📦 My Orders'],['💰 Add Funds','👤 My Profile'],['🔗 Sync Gmail','🎧 Support']]
-CUSTOMER_COMMANDS=[('start','Open NOTIVA'),('menu','Show main menu'),('app','Open Mini App'),('balance','View wallet balance'),('orders','View orders'),('fund','Wallet information'),('profile','View account'),('sync','Link account in browser'),('support','Customer support'),('paysupport','Payment support')]
-CUSTOMER_ALIASES={label:cmd for label,cmd in [('Social Media Service 🛍️','app'),('Add Fund 💰','fund'),('My Balance 💳','balance'),('My Orders 📦','orders'),('Support 🎧','support'),('My Profile 👤','profile'),('🔗 Sync Gmail / browser','sync'),('🛍️ Social Media Services','app'),('💳 My Balance','balance'),('📦 My Orders','orders'),('💰 Add Funds','fund'),('👤 My Profile','profile'),('🔗 Sync Gmail','sync'),('🎧 Support','support')]}
+CUSTOMER_ROWS=[['🛍️ Social Media Services'],['💳 My Balance','📦 My Orders'],['💳 Payments','👤 My Profile'],['🔗 Sync Gmail','🎧 Support']]
+CUSTOMER_COMMANDS=[('start','Open NOTIVA'),('menu','Show main menu'),('app','Open Mini App'),('balance','View wallet balance'),('orders','View orders'),('fund','Payment history'),('profile','View account'),('sync','Link account in browser'),('support','Customer support'),('paysupport','Payment support')]
+CUSTOMER_ALIASES={label:cmd for label,cmd in [('Social Media Service 🛍️','app'),('Add Fund 💰','fund'),('My Balance 💳','balance'),('My Orders 📦','orders'),('Support 🎧','support'),('My Profile 👤','profile'),('🔗 Sync Gmail / browser','sync'),('🛍️ Social Media Services','app'),('💳 My Balance','balance'),('📦 My Orders','orders'),('💰 Add Funds','fund'),('💳 Payments','fund'),('👤 My Profile','profile'),('🔗 Sync Gmail','sync'),('🎧 Support','support')]}
 def tg_customer_keyboard():
  return {'keyboard':[[{'text':label} for label in row] for row in CUSTOMER_ROWS],'resize_keyboard':True,'is_persistent':True,'input_field_placeholder':'Choose a service…'}
 def tg_customer_app(conf,cid,text):
@@ -282,7 +282,9 @@ def tg_customer(conf,cid,text,sender=None):
    greeting=f'🎉 Congratulations, {name}!' if first else f'✨ Welcome back, {name}!'
    message=f'<b>{greeting}</b>\n━━━━━━━━━━━━━━━━━━\n<b>NOTIVA • Digital Services</b>\nYour account is active.\n\n💳 <b>Available balance</b> · {balance}\n\nChoose an option below.'
   elif cmd=='app':message=None
-  elif cmd=='fund':message=f'<b>💰 Your NOTIVA wallet</b>\n━━━━━━━━━━━━━━━━━━\nAvailable balance: <b>{balance}</b>\nMinimum website deposit: ₹10\n\nPayments are not accepted inside Telegram. Approved website deposits appear here automatically.'
+  elif cmd=='fund':
+   rows=c.execute('SELECT id,amount,status FROM deposits WHERE uid=? ORDER BY id DESC LIMIT 10',(u['id'],)).fetchall()
+   message=f'<b>💳 Payment history</b>\n━━━━━━━━━━━━━━━━━━\nAvailable balance: <b>{balance}</b>\nMinimum website deposit: ₹10\n\n'+('\n'.join(f'#{r["id"]} · ₹{r["amount"]/100:.2f} · {html.escape(r["status"])}' for r in rows) if rows else 'No payment requests yet.')+'\n\nCheckout is unavailable inside Telegram. Approved website deposits appear here automatically.'
   elif cmd=='balance':message=f'<b>💳 Available balance</b>\n━━━━━━━━━━━━━━━━━━\n<b>{balance}</b>\n\nYour website and Mini App use this same balance.'
   elif cmd=='orders':
    rows=c.execute('SELECT id,total,status FROM orders WHERE uid=? ORDER BY id DESC LIMIT 10',(u['id'],)).fetchall()
@@ -548,9 +550,9 @@ class Handler(BaseHTTPRequestHandler):
    self.reply({'user':user},cookie=self.cookie(t,604800));return
   if m=='GET' and p=='public':
    with db() as c:
-    c.execute('BEGIN');conf=settings(c,('phone','email','notices','banner','brand','subtitle','upi_id','google_client_id','google_client_secret','google_redirect_uri','contact_alerts'));u=self.session(c,False);rev=c.execute('SELECT rev FROM catalog_revision WHERE id=1').fetchone()[0]
+    c.execute('BEGIN');conf=settings(c,('phone','email','notices','banner','brand','subtitle','upi_id','google_client_id','google_client_secret','google_redirect_uri','contact_alerts','payment_presets','payment_note'));u=self.session(c,False);rev=c.execute('SELECT rev FROM catalog_revision WHERE id=1').fetchone()[0]
     requested=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('rev',[''])[0]
-    result={'config':{**{k:conf[k] for k in ('phone','email','notices','banner','brand','subtitle')},'upi_ready':bool(conf['upi_id']),'google_ready':google_config(conf),'contact_alerts':bool(conf['contact_alerts'])},'catalog_revision':rev,'user':self.publicuser(u),'read':[r[0] for r in c.execute('SELECT notice_id FROM notice_reads WHERE uid=?',(u['id'],))] if u else [],'server_time':now(),'payment_events':[]}
+    result={'config':{**{k:conf[k] for k in ('phone','email','notices','banner','brand','subtitle')},'upi_ready':bool(conf['upi_id']),'payment_presets':conf['payment_presets'],'payment_note':conf['payment_note'],'google_ready':google_config(conf),'contact_alerts':bool(conf['contact_alerts'])},'catalog_revision':rev,'user':self.publicuser(u),'read':[r[0] for r in c.execute('SELECT notice_id FROM notice_reads WHERE uid=?',(u['id'],))] if u else [],'server_time':now(),'payment_events':[]}
     if requested!=str(rev):result['services']=catalog(c)
     if u:result['payment_events']=[dict(r) for r in c.execute("SELECT id,amount,status,created FROM deposits WHERE uid=? AND (status='Pending' OR (status='Approved' AND celebrated=0)) ORDER BY id DESC LIMIT 30",(u['id'],))]
     return result
@@ -754,6 +756,16 @@ class Handler(BaseHTTPRequestHandler):
     put(c,'stars_enabled',False)
     if settings(c)['telegram_admin_token'] and not re.fullmatch(r'[1-9][0-9]{0,19}',settings(c)['telegram_chat_id']):raise Problem('Admin bot requires your private numeric chat ID')
     if settings(c)['telegram_controls'] and not re.fullmatch(r'[1-9][0-9]{0,19}',settings(c)['telegram_chat_id']):raise Problem('Bot controls require your private numeric Telegram user/chat ID')
+    if 'payment_presets' in a:
+     raw=str(a['payment_presets']).strip().split(',')
+     if not 1<=len(raw)<=4 or any(not re.fullmatch(r'[0-9]{1,6}',x.strip()) for x in raw):raise Problem('Enter 1–4 whole rupee amounts separated by commas')
+     vals=sorted(set(int(x) for x in raw))
+     if any(not 10<=v<=100000 for v in vals):raise Problem('Quick amounts must be ₹10–₹100,000')
+     put(c,'payment_presets',','.join(map(str,vals)))
+    if 'payment_note' in a:
+     val=str(a['payment_note']).strip()
+     if len(val)>300:raise Problem('Payment instructions must be under 300 characters')
+     put(c,'payment_note',val)
     if 'upi_id' in a:
      val=str(a['upi_id']).strip()
      if val and not re.fullmatch(r'[A-Za-z0-9._-]{2,100}@[A-Za-z0-9.-]{2,64}',val):raise Problem('Enter a valid UPI ID, e.g. name@bank')
@@ -793,10 +805,7 @@ class Handler(BaseHTTPRequestHandler):
     sid=str(a['id']);override=None if a.get('override','')=='' else str(decimalval(a['override'],'.01',100000000));alias=str(a.get('alias','')).strip()[:300];r=c.execute('UPDATE services SET active=?,override=?,alias=? WHERE id=?',(1 if a.get('active') is True else 0,override,alias,sid))
     if not r.rowcount:raise Problem('Service not found',404)
    elif p=='deposit':
-    dep=c.execute('SELECT * FROM deposits WHERE id=?',(a['id'],)).fetchone();decision=a['decision']
-    if not dep or dep['status']!='Pending' or decision not in ('Approved','Rejected'):raise Problem('Deposit already handled or invalid',409)
-    c.execute('UPDATE deposits SET status=? WHERE id=?',(decision,dep['id']))
-    if decision=='Approved':credit(c,dep['uid'],dep['amount'],f'Deposit #{dep["id"]}')
+    actor=self.session(c,admin=True)['id'];deposit_decision(c,int(a['id']),a['decision'],actor,'web-deposit')
    elif p=='review':
     order=c.execute('SELECT * FROM orders WHERE id=?',(a['id'],)).fetchone();decision=a['decision']
     if not order or order['status'] not in ('Needs review','Submitting') or (order['status']=='Submitting' and now()-order['created']<600) or decision not in ('Refunded','Submitted'):raise Problem('Only unresolved orders can be reviewed (submitting orders must be at least 10 minutes old)',409)
