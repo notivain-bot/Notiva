@@ -41,6 +41,7 @@ def init():
   if 'username' not in {r['name'] for r in c.execute('PRAGMA table_info(users)')}:c.execute('ALTER TABLE users ADD COLUMN username TEXT COLLATE NOCASE')
   if 'is_guest' not in {r['name'] for r in c.execute('PRAGMA table_info(users)')}:c.execute('ALTER TABLE users ADD COLUMN is_guest INTEGER NOT NULL DEFAULT 0')
   c.execute('CREATE UNIQUE INDEX IF NOT EXISTS users_username ON users(username)')
+  c.execute('CREATE TABLE IF NOT EXISTS credential_setup(hash TEXT PRIMARY KEY, expires INTEGER NOT NULL)')
   c.execute("""CREATE TABLE IF NOT EXISTS order_help(
    id INTEGER PRIMARY KEY, oid INTEGER NOT NULL REFERENCES orders(id), question TEXT NOT NULL,
    created INTEGER NOT NULL, reply TEXT, answered INTEGER, actor INTEGER REFERENCES users(id))""")
@@ -92,6 +93,10 @@ def init():
   if not c.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():
    if not email or len(pw)<12:raise RuntimeError('Set NOTIVA_ADMIN_EMAIL and NOTIVA_ADMIN_PASSWORD (12+ characters) before first start.')
    c.execute("INSERT INTO users(name,email,password,role,created) VALUES(?,?,?,'admin',?)",('Administrator',email,password(pw),now()))
+def mark_credential_setup(c,t):
+ c.execute('DELETE FROM credential_setup WHERE expires<=?',(now(),))
+ c.execute('INSERT OR REPLACE INTO credential_setup VALUES(?,?)',(tokenhash(t),now()+600))
+
 def claim_username(c,uid,value):
  handle=str(value).strip().lower()
  if not re.fullmatch(r'[a-z0-9_]{3,24}',handle):raise Problem('Use 3–24 letters, numbers or underscores for your username')
@@ -232,8 +237,7 @@ def google_account(c,identity,link_session):
   if linked['role']!='user':raise Problem('Admin must use password login',403)
   uid=linked['id'];kind='Google sign-in'
  else:
-  if c.execute('SELECT 1 FROM users WHERE email=?',(email,)).fetchone():raise Problem('Existing email: sign in with password and link Google in Profile',409)
-  uid=c.execute('INSERT INTO users(name,email,password,created,google_sub) VALUES(?,?,?,?,?)',(name,email,password(secrets.token_urlsafe(48)),now(),sub)).lastrowid;kind='New Google account'
+  raise Problem('Google registration is closed. Create an account with a username and password.',403)
  u=c.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone();login_alert(c,u,kind);return u
 
 def telegram_identity(raw,token):
@@ -473,7 +477,7 @@ class Handler(BaseHTTPRequestHandler):
    if not flow or not google_config(conf):raise Problem('Google sign-in expired')
    identity=google_identity(conf,code,flow['verifier'])
    with db(True) as c:
-    u=google_account(c,identity,flow['link_session']);t=secrets.token_hex(32);c.execute('INSERT INTO sessions VALUES(?,?,?)',(tokenhash(t),u['id'],now()+604800))
+    u=google_account(c,identity,flow['link_session']);t=secrets.token_hex(32);c.execute('INSERT INTO sessions VALUES(?,?,?)',(tokenhash(t),u['id'],now()+604800));mark_credential_setup(c,t)
    self.redirect('/?auth=google-ok',(self.cookie(t,604800),self.oauth_cookie('',0)))
   except Problem as e:self.redirect('/?auth='+urllib.parse.quote(str(e)),(self.oauth_cookie('',0),))
   except Exception:self.redirect('/?auth=Google%20sign-in%20failed',(self.oauth_cookie('',0),))
@@ -537,7 +541,7 @@ class Handler(BaseHTTPRequestHandler):
     if current and current['id']!=row['uid']:raise Problem('Sign out of the other account before syncing',409)
     u=c.execute('SELECT * FROM users WHERE id=? AND role="user"',(row['uid'],)).fetchone()
     if not u:raise Problem('Account unavailable',403)
-    c.execute('DELETE FROM browser_links WHERE hash=?',(tokenhash(code),));t=secrets.token_hex(32);c.execute('INSERT INTO sessions VALUES(?,?,?)',(tokenhash(t),u['id'],now()+604800));login_alert(c,u,'Browser synced')
+    c.execute('DELETE FROM browser_links WHERE hash=?',(tokenhash(code),));t=secrets.token_hex(32);c.execute('INSERT INTO sessions VALUES(?,?,?)',(tokenhash(t),u['id'],now()+604800));mark_credential_setup(c,t);login_alert(c,u,'Browser synced')
    self.reply({'user':self.publicuser(u)},cookie=self.cookie(t,604800));return
   if m=='POST' and p=='telegram-login':
    with db(True) as c:
@@ -559,7 +563,7 @@ class Handler(BaseHTTPRequestHandler):
      uid=c.execute('INSERT INTO users(name,email,password,created,telegram_id) VALUES(?,NULL,?,?,?)',(name,password(secrets.token_urlsafe(48)),now(),tid)).lastrowid;kind='New Telegram account'
     signed_user=json.loads(dict(urllib.parse.parse_qsl(a['init_data']))['user']);username=str(signed_user.get('username') or '')
     c.execute('UPDATE users SET telegram_username=? WHERE id=?',(username if re.fullmatch(r'[A-Za-z0-9_]{1,32}',username) else None,uid))
-    u=c.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone();login_alert(c,u,kind);t=secrets.token_hex(32);c.execute('INSERT INTO sessions VALUES(?,?,?)',(tokenhash(t),uid,now()+604800));c.execute('INSERT INTO mini_sessions VALUES(?)',(tokenhash(t),))
+    u=c.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone();login_alert(c,u,kind);t=secrets.token_hex(32);c.execute('INSERT INTO sessions VALUES(?,?,?)',(tokenhash(t),uid,now()+604800));c.execute('INSERT INTO mini_sessions VALUES(?)',(tokenhash(t),));mark_credential_setup(c,t)
    self.reply({'user':self.publicuser(u),'new_account':kind=='New Telegram account'},cookie=self.cookie(t,604800));return
   if m=='POST' and p=='google-start':
    if self.headers.get('X-Notiva-Mini')=='1':raise Problem('Use Sync Gmail / browser in the Telegram bot',403)
@@ -596,7 +600,7 @@ class Handler(BaseHTTPRequestHandler):
     k=self.client_address[0]; recent=[t for t in LIMITS.get(k,[]) if t>now()-60];LIMITS[k]=recent+[now()]
     if len(recent)>=12:raise Problem('Too many attempts; try again later',429)
    email=str(a.get('email','')).strip().lower();pw=str(a.get('password',''));name=str(a.get('name','')).strip()[:80]
-   identifier=str(a.get('identifier',email)).strip().lower()
+   identifier=str(a.get('identifier',a.get('username',email))).strip().lower()
    if not 1<=len(pw)<=256 or len(identifier)>254:raise Problem('Invalid sign-in details')
    if p=='register' and email and (not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or len(email)>254):raise Problem('Enter a valid email address')
    with db(True) as c:
@@ -623,8 +627,9 @@ class Handler(BaseHTTPRequestHandler):
      login_alert(c,u,'New registration')
     elif not u or not u['password'] or not check_password(pw,u['password']):raise Problem('Incorrect username, email or password',401)
     if p=='login' and u['role']=='user':login_alert(c,u,'Password sign-in')
-    t=secrets.token_hex(32);c.execute('DELETE FROM sessions WHERE expires<=?',(now(),));c.execute('INSERT INTO sessions VALUES(?,?,?)',(tokenhash(t),u['id'],now()+604800));user=self.publicuser(u)
-   self.reply({'user':user},cookie=self.cookie(t,604800));return
+    age=30*86400 if a.get('remember') is True and u['role']=='user' else 604800
+    t=secrets.token_hex(32);c.execute('DELETE FROM sessions WHERE expires<=?',(now(),));c.execute('INSERT INTO sessions VALUES(?,?,?)',(tokenhash(t),u['id'],now()+age));user=self.publicuser(u)
+   self.reply({'user':user},cookie=self.cookie(t,age));return
   if m=='GET' and p=='public':
    with db() as c:
     c.execute('BEGIN');conf=settings(c,('phone','email','notices','banner','brand','subtitle','upi_id','google_client_id','google_client_secret','google_redirect_uri','contact_alerts','payment_presets','payment_note'));u=self.session(c,False);rev=c.execute('SELECT rev FROM catalog_revision WHERE id=1').fetchone()[0]
@@ -702,6 +707,21 @@ class Handler(BaseHTTPRequestHandler):
     if not conf['upi_id']:raise Problem('UPI payment is not configured',503)
     uri='upi://pay?'+urllib.parse.urlencode({'pa':conf['upi_id'],'pn':conf['upi_name'],'am':f'{D(amount)/100:.2f}','cu':'INR','tn':'NOTIVA wallet top-up'},quote_via=urllib.parse.quote)
     img=qrcode.make(uri);buf=io.BytesIO();img.save(buf,format='PNG');return {'qr':'data:image/png;base64,'+base64.b64encode(buf.getvalue()).decode(),'uri':uri,'amount':amount,'payee':conf['upi_id']}
+   if m=='POST' and p=='credentials':
+    if u['role']!='user' or u['is_guest']:raise Problem('Create an account first',403)
+    pw=str(a.get('password',''));old=str(a.get('current_password',''))
+    if not 10<=len(pw)<=256 or a.get('confirm_password')!=pw:raise Problem('Use matching passwords of 10–256 characters')
+    with LOCK:
+     k='credentials:'+str(uid);recent=[t for t in LIMITS.get(k,[]) if t>now()-60];LIMITS[k]=recent+[now()]
+     if len(recent)>=6:raise Problem('Too many attempts; try again later',429)
+    match=re.search(r'notiva_session=([a-f0-9]{64})',self.headers.get('Cookie',''));sh=tokenhash(match[1])
+    fresh=c.execute('SELECT 1 FROM credential_setup WHERE hash=? AND expires>?',(sh,now())).fetchone()
+    if not fresh and (not 1<=len(old)<=256 or not u['password'] or not check_password(old,u['password'])):raise Problem('Enter your current password or sign in again using your linked account',403)
+    claim_username(c,uid,a.get('username',''));c.execute('UPDATE users SET password=? WHERE id=?',(password(pw),uid))
+    c.execute('DELETE FROM credential_setup WHERE hash IN (SELECT hash FROM sessions WHERE uid=?)',(uid,))
+    c.execute('DELETE FROM mini_sessions WHERE hash IN (SELECT hash FROM sessions WHERE uid=? AND hash<>?)',(uid,sh))
+    c.execute('DELETE FROM sessions WHERE uid=? AND hash<>?',(uid,sh))
+    return {'user':self.publicuser(c.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone())}
    if m=='POST' and p=='profile':
     name=str(a['name']).strip()[:80]
     if not name:raise Problem('Name required')
