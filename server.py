@@ -38,8 +38,22 @@ def init():
   c.execute('PRAGMA journal_mode=WAL');c.executescript('''CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,name TEXT,email TEXT UNIQUE,password TEXT,role TEXT DEFAULT 'user',balance INTEGER DEFAULT 0 CHECK(balance>=0),created INTEGER);CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY,uid INTEGER REFERENCES users(id),expires INTEGER);CREATE TABLE IF NOT EXISTS services(id TEXT PRIMARY KEY,name TEXT,category TEXT,platform TEXT,rate TEXT,min INTEGER,max INTEGER,type TEXT,active INTEGER DEFAULT 1,override TEXT,alias TEXT,available INTEGER DEFAULT 1);CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY,uid INTEGER REFERENCES users(id),service TEXT,name TEXT,link TEXT,qty INTEGER,total INTEGER,status TEXT,remote TEXT,created INTEGER,request_id TEXT, UNIQUE(uid,request_id));CREATE TABLE IF NOT EXISTS deposits(id INTEGER PRIMARY KEY,uid INTEGER REFERENCES users(id),amount INTEGER,utr TEXT UNIQUE,status TEXT,created INTEGER);CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY,uid INTEGER REFERENCES users(id),amount INTEGER,reason TEXT,created INTEGER);''')
   if 'phone' not in {r['name'] for r in c.execute('PRAGMA table_info(users)')}:c.execute("ALTER TABLE users ADD COLUMN phone TEXT DEFAULT ''")
   c.execute("CREATE TABLE IF NOT EXISTS notice_reads(uid INTEGER REFERENCES users(id), notice_id TEXT, PRIMARY KEY(uid,notice_id))")
+  if 'username' not in {r['name'] for r in c.execute('PRAGMA table_info(users)')}:c.execute('ALTER TABLE users ADD COLUMN username TEXT COLLATE NOCASE')
+  if 'is_guest' not in {r['name'] for r in c.execute('PRAGMA table_info(users)')}:c.execute('ALTER TABLE users ADD COLUMN is_guest INTEGER NOT NULL DEFAULT 0')
+  c.execute('CREATE UNIQUE INDEX IF NOT EXISTS users_username ON users(username)')
+  c.execute("""CREATE TABLE IF NOT EXISTS order_help(
+   id INTEGER PRIMARY KEY, oid INTEGER NOT NULL REFERENCES orders(id), question TEXT NOT NULL,
+   created INTEGER NOT NULL, reply TEXT, answered INTEGER, actor INTEGER REFERENCES users(id))""")
+  c.execute('CREATE UNIQUE INDEX IF NOT EXISTS order_help_pending ON order_help(oid) WHERE reply IS NULL')
+  c.execute('CREATE INDEX IF NOT EXISTS order_help_threads ON order_help(oid,id)')
+  c.execute('CREATE INDEX IF NOT EXISTS orders_owner_id ON orders(uid,id)')
+  c.execute('CREATE TABLE IF NOT EXISTS order_drafts(uid INTEGER REFERENCES users(id) ON DELETE CASCADE, id TEXT, service TEXT, name TEXT, link TEXT, qty INTEGER, created INTEGER, PRIMARY KEY(uid,id))')
+  c.execute('CREATE TABLE IF NOT EXISTS saved_services(uid INTEGER REFERENCES users(id) ON DELETE CASCADE, service TEXT, PRIMARY KEY(uid,service))')
   cols={r['name'] for r in c.execute('PRAGMA table_info(deposits)')}
   if 'proof' not in cols:c.execute('ALTER TABLE deposits ADD COLUMN proof TEXT')
+  if 'review_note' not in cols:c.execute("ALTER TABLE deposits ADD COLUMN review_note TEXT NOT NULL DEFAULT ''")
+  if 'reviewed_at' not in cols:c.execute('ALTER TABLE deposits ADD COLUMN reviewed_at INTEGER')
+  c.execute('CREATE INDEX IF NOT EXISTS deposits_reviewed ON deposits(uid,reviewed_at DESC,id DESC) WHERE reviewed_at IS NOT NULL')
   if 'proof_hash' not in cols:c.execute('ALTER TABLE deposits ADD COLUMN proof_hash TEXT')
   c.execute('CREATE UNIQUE INDEX IF NOT EXISTS deposit_proof_hash ON deposits(proof_hash)')
   if 'celebrated' not in cols:
@@ -78,6 +92,12 @@ def init():
   if not c.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():
    if not email or len(pw)<12:raise RuntimeError('Set NOTIVA_ADMIN_EMAIL and NOTIVA_ADMIN_PASSWORD (12+ characters) before first start.')
    c.execute("INSERT INTO users(name,email,password,role,created) VALUES(?,?,?,'admin',?)",('Administrator',email,password(pw),now()))
+def claim_username(c,uid,value):
+ handle=str(value).strip().lower()
+ if not re.fullmatch(r'[a-z0-9_]{3,24}',handle):raise Problem('Use 3–24 letters, numbers or underscores for your username')
+ if c.execute('SELECT 1 FROM users WHERE username=? AND id<>?',(handle,uid)).fetchone():raise Problem('That username is already taken',409)
+ c.execute('UPDATE users SET username=? WHERE id=?',(handle,uid))
+
 def decimalval(x,lo=0,hi=1000000):
  try:v=D(str(x)); assert v.is_finite() and D(str(lo))<=v<=D(str(hi)); return v
  except:raise Problem('Invalid numeric value')
@@ -196,11 +216,12 @@ def google_account(c,identity,link_session):
   if linked and linked['id']!=u['id']:
    if not u['telegram_id'] or u['email'] is not None or u['google_sub'] or linked['role']!='user' or linked['telegram_id']:raise Problem('Accounts cannot be merged automatically; contact support',409)
    source,target=u['id'],linked['id']
+   c.execute('INSERT OR IGNORE INTO saved_services SELECT ?,service FROM saved_services WHERE uid=?',(target,source))
    if c.execute("SELECT 1 FROM orders WHERE uid=? AND status IN ('Submitting','Needs review')",(source,)).fetchone():raise Problem('Resolve pending orders before syncing',409)
    if c.execute('SELECT 1 FROM bot_daily a JOIN bot_daily b ON a.day=b.day WHERE a.uid=? AND b.uid=?',(source,target)).fetchone():raise Problem('Overlapping daily rewards; contact support',409)
    if c.execute('SELECT 1 FROM orders a JOIN orders b ON a.request_id=b.request_id WHERE a.uid=? AND b.uid=?',(source,target)).fetchone():raise Problem('Order conflict; contact support',409)
    c.execute('UPDATE users SET telegram_id=NULL,telegram_username=NULL WHERE id=?',(source,));c.execute('UPDATE users SET telegram_id=?,telegram_username=?,username_consent=? WHERE id=?',(u['telegram_id'],u['telegram_username'],u['username_consent'],target))
-   for table in ('orders','deposits','ledger','bot_daily','star_invoices'):
+   for table in ('orders','deposits','ledger','bot_daily','star_invoices','order_drafts'):
     c.execute(f'UPDATE {table} SET uid=? WHERE uid=?',(target,source))
    c.execute('INSERT OR IGNORE INTO notice_reads SELECT ?,notice_id FROM notice_reads WHERE uid=?',(target,source));c.execute('DELETE FROM notice_reads WHERE uid=?',(source,))
    c.execute('UPDATE users SET balance=balance+? WHERE id=?',(u['balance'],target));c.execute('DELETE FROM mini_sessions WHERE hash IN (SELECT hash FROM sessions WHERE uid=?)',(source,));c.execute('DELETE FROM sessions WHERE uid=?',(source,));c.execute('DELETE FROM browser_links WHERE uid=?',(source,));c.execute('DELETE FROM users WHERE id=?',(source,));u=c.execute('SELECT * FROM users WHERE id=?',(target,)).fetchone()
@@ -228,10 +249,34 @@ def telegram_identity(raw,token):
  if type(tid)!=int or tid<=0 or tid>=2**53 or u.get('is_bot'):raise Problem('Invalid Telegram user',403)
  return str(tid),(' '.join(str(u.get(k) or '') for k in ('first_name','last_name')).strip() or 'Telegram customer')[:80],sig
 
-def deposit_decision(c,ident,decision,actor,source):
+def admin_workload(c,cutoff):
+ counts={}
+ queries={
+  'payments':("SELECT count(*),min(created),coalesce(sum(amount),0) FROM deposits WHERE status='Pending'",()),
+  'orders':("SELECT count(*),min(created),0 FROM orders WHERE status='Needs review' OR (status='Submitting' AND created<=?)",(cutoff,)),
+  'support':("SELECT count(*),min(created),0 FROM order_help WHERE reply IS NULL",())}
+ for key,(sql,args) in queries.items():
+  count,oldest,amount=c.execute(sql,args).fetchone()
+  counts[key]={'count':count,'oldest':oldest,'amount':amount}
+ return counts
+
+def account_updates(c,uid):
+ payments=c.execute("""SELECT id,amount,status,utr,review_note,created,reviewed_at FROM deposits
+  WHERE uid=? AND reviewed_at IS NOT NULL ORDER BY reviewed_at DESC,id DESC LIMIT 30""",(uid,))
+ updates=[{'id':'payment/'+str(d['id']),'kind':'Payment','target':d['id'],'time':d['reviewed_at'],
+           'status':d['status'],'amount':d['amount'],'reference':d['utr'],'submitted':d['created'],
+           'message':d['review_note'] or ''} for d in payments]
+ replies=c.execute("""SELECT h.id,h.oid,h.reply,h.answered,o.name FROM orders o JOIN order_help h ON h.oid=o.id
+  WHERE o.uid=? AND h.answered IS NOT NULL ORDER BY h.answered DESC,h.id DESC LIMIT 30""",(uid,))
+ updates.extend({'id':'reply/'+str(h['id']),'kind':'Support','target':h['oid'],'time':h['answered'],
+                 'name':h['name'],'message':h['reply']} for h in replies)
+ return sorted(updates,key=lambda u:(u['time'],u['id']),reverse=True)
+
+def deposit_decision(c,ident,decision,actor,source,note=''):
  dep=c.execute('SELECT * FROM deposits WHERE id=?',(ident,)).fetchone()
  if not dep or dep['status']!='Pending' or decision not in ('Approved','Rejected'):raise Problem('Deposit already handled or invalid',409)
- c.execute('UPDATE deposits SET status=? WHERE id=?',(decision,dep['id']))
+ if not isinstance(note,str) or len(note.strip())>240:raise Problem('Use a review note of up to 240 characters')
+ c.execute('UPDATE deposits SET status=?,review_note=?,reviewed_at=? WHERE id=?',(decision,note.strip(),now(),dep['id']))
  if decision=='Approved':credit(c,dep['uid'],dep['amount'],f'Deposit #{dep["id"]}')
  c.execute('INSERT INTO admin_audit(actor,action,detail,created) VALUES(?,?,?,?)',(actor,source, str(ident)+' '+decision,now()))
  return dep
@@ -252,7 +297,11 @@ def tg_stats(c):
 
 def tg_summary(v):return f"NOTIVA dashboard · {v['day']} UTC\nPage opens: {v['web']} web / {v['mini']} Mini App\nCustomers: {v['users']} ({v['telegram_users']} Telegram linked)\nOrders: {v['orders']}\nPending deposits: {v['pending']}\nApproved deposits: ₹{v['approved_cents']/100:.2f}"
 
+REJECTION_REASONS={'reference':'Payment reference could not be verified.','amount':'Received amount does not match the request.','proof':'Payment proof was unreadable.'}
 def tg_keyboard(ident,confirm=None):
+ if confirm=='Rejected':
+  rows=[[{'text':'Reject: '+reason,'callback_data':f'dep:confirm:Rejected:{ident}:{key}'}] for key,reason in REJECTION_REASONS.items()]
+  return {'inline_keyboard':rows+[[{'text':'Cancel','callback_data':f'dep:cancel:{ident}'}]]}
  if confirm:return {'inline_keyboard':[[{'text':'Confirm '+confirm,'callback_data':f'dep:confirm:{confirm}:{ident}'},{'text':'Cancel','callback_data':f'dep:cancel:{ident}'}]]}
  return {'inline_keyboard':[[{'text':'Review approve','callback_data':f'dep:ask:Approved:{ident}'},{'text':'Review reject','callback_data':f'dep:ask:Rejected:{ident}'}]]}
 
@@ -283,8 +332,8 @@ def tg_customer(conf,cid,text,sender=None):
    message=f'<b>{greeting}</b>\n━━━━━━━━━━━━━━━━━━\n<b>NOTIVA • Digital Services</b>\nYour account is active.\n\n💳 <b>Available balance</b> · {balance}\n\nChoose an option below.'
   elif cmd=='app':message=None
   elif cmd=='fund':
-   rows=c.execute('SELECT id,amount,status FROM deposits WHERE uid=? ORDER BY id DESC LIMIT 10',(u['id'],)).fetchall()
-   message=f'<b>💳 Payment history</b>\n━━━━━━━━━━━━━━━━━━\nAvailable balance: <b>{balance}</b>\nMinimum website deposit: ₹10\n\n'+('\n'.join(f'#{r["id"]} · ₹{r["amount"]/100:.2f} · {html.escape(r["status"])}' for r in rows) if rows else 'No payment requests yet.')+'\n\nCheckout is unavailable inside Telegram. Approved website deposits appear here automatically.'
+   rows=c.execute('SELECT id,amount,status,review_note FROM deposits WHERE uid=? ORDER BY id DESC LIMIT 10',(u['id'],)).fetchall()
+   message=f'<b>💳 Payment history</b>\n━━━━━━━━━━━━━━━━━━\nAvailable balance: <b>{balance}</b>\nMinimum website deposit: ₹10\n\n'+('\n'.join(f'#{r["id"]} · ₹{r["amount"]/100:.2f} · {html.escape(r["status"])}'+(' — '+html.escape(r["review_note"]) if r["review_note"] else '') for r in rows) if rows else 'No payment requests yet.')+'\n\nCheckout is unavailable inside Telegram. Approved website deposits appear here automatically.'
   elif cmd=='balance':message=f'<b>💳 Available balance</b>\n━━━━━━━━━━━━━━━━━━\n<b>{balance}</b>\n\nYour website and Mini App use this same balance.'
   elif cmd=='orders':
    rows=c.execute('SELECT id,total,status FROM orders WHERE uid=? ORDER BY id DESC LIMIT 10',(u['id'],)).fetchall()
@@ -333,7 +382,7 @@ def tg_handle(conf,update):
    tg_api(conf,'answerCallbackQuery',callback_query_id=cb['id'],text='Admin only');return
   data=cb.get('data','');answer='Invalid action'
   try:
-   m=re.fullmatch(r'dep:(ask|confirm):(Approved|Rejected):([0-9]+)',data)
+   m=re.fullmatch(r'dep:(ask|confirm):(Approved|Rejected):([0-9]+)(?::(reference|amount|proof))?',data)
    cancel=re.fullmatch(r'dep:cancel:([0-9]+)',data)
    if data in ('nav:stats','nav:visitors','nav:pending','nav:orders','nav:users','nav:services','nav:queue','nav:help'):
     tg_admin_view(conf,cid,data[4:]);answer='Opened'
@@ -349,7 +398,7 @@ def tg_handle(conf,update):
      with db(True) as c:
       current=settings(c)
       if not current['telegram_controls'] or current['telegram_chat_id']!=cid or current['telegram_admin_token']!=conf['telegram_token']:raise Problem('Admin access revoked',403)
-      actor=c.execute("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").fetchone()[0];deposit_decision(c,ident,decision,actor,'telegram-deposit:'+cid)
+      actor=c.execute("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").fetchone()[0];deposit_decision(c,ident,decision,actor,'telegram-deposit:'+cid,REJECTION_REASONS.get(m[4],'') if decision=='Rejected' else '')
      answer=decision+' successfully';tg_api(conf,'editMessageReplyMarkup',chat_id=cid,message_id=msg['message_id'],reply_markup={'inline_keyboard':[]})
   except Problem as e:answer=str(e)
   finally:tg_api(conf,'answerCallbackQuery',callback_query_id=cb['id'],text=answer[:190])
@@ -437,7 +486,7 @@ class Handler(BaseHTTPRequestHandler):
   if required and not u:raise Problem('Sign in first',401)
   if admin and (not u or u['role']!='admin'):raise Problem('Admin access required',403)
   return u
- def publicuser(self,u):return {k:u[k] for k in ('id','name','email','phone','role','balance','contact_consent','username_consent')} | {'google_linked':bool(u['google_sub']),'telegram_linked':bool(u['telegram_id'])} if u else None
+ def publicuser(self,u):return {k:u[k] for k in ('id','name','username','email','phone','role','balance','contact_consent','username_consent')} | {'is_guest':bool(u['is_guest']),'google_linked':bool(u['google_sub']),'telegram_linked':bool(u['telegram_id'])} if u else None
  def cookie(self,t,age):return f'notiva_session={t}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}'+('; Secure' if os.environ.get('NOTIVA_SECURE_COOKIE','1')=='1' else '')
  def body(self):
   if self.headers.get('X-Notiva-Request')!='1' or self.headers.get('Content-Type','').split(';')[0]!='application/json':raise Problem('Invalid request',403)
@@ -529,22 +578,50 @@ class Handler(BaseHTTPRequestHandler):
     c.execute('DELETE FROM oauth_states WHERE expires<=?',(now(),));c.execute('INSERT INTO oauth_states VALUES(?,?,?,?)',(tokenhash(state),verifier,now()+600,link))
    url='https://accounts.google.com/o/oauth2/v2/auth?'+urllib.parse.urlencode({'client_id':conf['google_client_id'],'redirect_uri':conf['google_redirect_uri'],'response_type':'code','scope':'openid email profile','state':state,'code_challenge':challenge,'code_challenge_method':'S256','prompt':'select_account'})
    self.reply({'url':url},cookie=self.oauth_cookie(state,600));return
+  if m=='POST' and p=='guest-checkout':
+   if self.headers.get('X-Notiva-Mini')=='1':raise Problem('Open the website for checkout',403)
+   with db(True) as c:
+    existing=self.session(c,False)
+    if existing:return {'user':self.publicuser(existing)}
+    with LOCK:
+     key='guest:'+self.client_address[0];recent=[t for t in LIMITS.get(key,[]) if t>now()-3600]
+     if len(recent)>=40:raise Problem('Too many new guest checkouts. Try later.',429)
+     LIMITS[key]=recent+[now()]
+    uid=c.execute("INSERT INTO users(name,created,is_guest) VALUES('Guest',?,1)",(now(),)).lastrowid
+    t=secrets.token_hex(32);age=30*86400;c.execute('INSERT INTO sessions VALUES(?,?,?)',(tokenhash(t),uid,now()+age))
+    user=self.publicuser(c.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone())
+   self.reply({'user':user},cookie=self.cookie(t,age));return
   if m=='POST' and p in ('register','login'):
    with LOCK:
     k=self.client_address[0]; recent=[t for t in LIMITS.get(k,[]) if t>now()-60];LIMITS[k]=recent+[now()]
     if len(recent)>=12:raise Problem('Too many attempts; try again later',429)
    email=str(a.get('email','')).strip().lower();pw=str(a.get('password',''));name=str(a.get('name','')).strip()[:80]
-   if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or len(email)>254 or not 1<=len(pw)<=256:raise Problem('Invalid email or password')
+   identifier=str(a.get('identifier',email)).strip().lower()
+   if not 1<=len(pw)<=256 or len(identifier)>254:raise Problem('Invalid sign-in details')
+   if p=='register' and email and (not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or len(email)>254):raise Problem('Enter a valid email address')
    with db(True) as c:
-    u=c.execute('SELECT * FROM users WHERE email=?',(email,)).fetchone()
+    u=c.execute('SELECT * FROM users WHERE email=? OR username=?',(identifier,identifier)).fetchone() if p=='login' else c.execute('SELECT * FROM users WHERE email=?',(email,)).fetchone()
     if p=='register':
-     if len(pw)<10 or not name:raise Problem('Name and password of at least 10 characters required')
+     handle=str(a.get('username','')).strip()
+     if not handle and not email:raise Problem('Enter a username')
+     if len(pw)<10:raise Problem('Use a password with at least 10 characters')
+     if ('confirm_password' in a or not email) and a.get('confirm_password')!=pw:raise Problem('The passwords do not match')
+     name=name or handle or email.split('@')[0]
      phone=str(a.get('phone','')).strip()
      if phone and not re.fullmatch(r'\+?[0-9]{10,15}',phone):raise Problem('Enter a valid phone number with country code if needed')
      if u:raise Problem('Email already registered',409)
-     uid=c.execute('INSERT INTO users(name,email,password,created,phone,contact_consent) VALUES(?,?,?,?,?,?)',(name,email,password(pw),now(),phone,int(a.get("contact_consent") is True))).lastrowid;u=c.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone()
+     guest=self.session(c,False)
+     if guest and guest['is_guest']:
+      uid=guest['id']
+      c.execute('UPDATE users SET name=?,email=?,password=?,is_guest=0 WHERE id=?',(name,email or None,password(pw),uid))
+      c.execute('DELETE FROM sessions WHERE uid=?',(uid,))
+     else:
+      uid=c.execute('INSERT INTO users(name,email,password,created,phone,contact_consent) VALUES(?,?,?,?,?,?)',(name,email or None,password(pw),now(),phone,int(a.get("contact_consent") is True))).lastrowid
+     u=c.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone()
+     if 'username' in a:
+      claim_username(c,uid,a['username']);u=c.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone()
      login_alert(c,u,'New registration')
-    elif not u or not check_password(pw,u['password']):raise Problem('Incorrect email or password',401)
+    elif not u or not u['password'] or not check_password(pw,u['password']):raise Problem('Incorrect username, email or password',401)
     if p=='login' and u['role']=='user':login_alert(c,u,'Password sign-in')
     t=secrets.token_hex(32);c.execute('DELETE FROM sessions WHERE expires<=?',(now(),));c.execute('INSERT INTO sessions VALUES(?,?,?)',(tokenhash(t),u['id'],now()+604800));user=self.publicuser(u)
    self.reply({'user':user},cookie=self.cookie(t,604800));return
@@ -552,7 +629,13 @@ class Handler(BaseHTTPRequestHandler):
    with db() as c:
     c.execute('BEGIN');conf=settings(c,('phone','email','notices','banner','brand','subtitle','upi_id','google_client_id','google_client_secret','google_redirect_uri','contact_alerts','payment_presets','payment_note'));u=self.session(c,False);rev=c.execute('SELECT rev FROM catalog_revision WHERE id=1').fetchone()[0]
     requested=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('rev',[''])[0]
-    result={'config':{**{k:conf[k] for k in ('phone','email','notices','banner','brand','subtitle')},'upi_ready':bool(conf['upi_id']),'payment_presets':conf['payment_presets'],'payment_note':conf['payment_note'],'google_ready':google_config(conf),'contact_alerts':bool(conf['contact_alerts'])},'catalog_revision':rev,'user':self.publicuser(u),'read':[r[0] for r in c.execute('SELECT notice_id FROM notice_reads WHERE uid=?',(u['id'],))] if u else [],'server_time':now(),'payment_events':[]}
+    result={'config':{**{k:conf[k] for k in ('phone','email','notices','banner','brand','subtitle')},'upi_ready':bool(conf['upi_id']),'payment_presets':conf['payment_presets'],'payment_note':conf['payment_note'],'google_ready':google_config(conf),'contact_alerts':bool(conf['contact_alerts'])},'catalog_revision':rev,'user':self.publicuser(u),'read':[],'server_time':now(),'payment_events':[]}
+    result['updates']=account_updates(c,u['id']) if u else []
+    if u:
+     ids=[n['id'] for n in conf['notices']]+['account:'+n['id'] for n in result['updates']]
+     if ids:
+      marks=','.join('?' for _ in ids)
+      result['read']=[r[0] for r in c.execute(f'SELECT notice_id FROM notice_reads WHERE uid=? AND notice_id IN ({marks})',(u['id'],*ids))]
     if requested!=str(rev):result['services']=catalog(c)
     if u:result['payment_events']=[dict(r) for r in c.execute("SELECT id,amount,status,created FROM deposits WHERE uid=? AND (status='Pending' OR (status='Approved' AND celebrated=0)) ORDER BY id DESC LIMIT 30",(u['id'],))]
     return result
@@ -566,16 +649,52 @@ class Handler(BaseHTTPRequestHandler):
    return self.admin(m,p[6:],a)
   with db(m=='POST') as c:
    u=self.session(c);uid=u['id']
+   if (m,p) in (('GET','order-help'),('POST','order-help')):
+    query=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+    oid=int(a.get('order',0) if m=='POST' else query.get('order',[0])[0])
+    if not c.execute('SELECT 1 FROM orders WHERE id=? AND uid=?',(oid,uid)).fetchone():raise Problem('Order not found',404)
+    if m=='POST':
+     question=str(a.get('question','')).strip()
+     if not 1<=len(question)<=1200:raise Problem('Enter a question of up to 1,200 characters')
+     pending=c.execute('SELECT question FROM order_help WHERE oid=? AND reply IS NULL',(oid,)).fetchone()
+     if pending and pending['question']!=question:raise Problem('A question for this order is already awaiting a reply',409)
+     if not pending:c.execute('INSERT INTO order_help(oid,question,created) VALUES(?,?,?)',(oid,question,now()))
+    return {'messages':[dict(r) for r in c.execute('SELECT question,created,reply,answered FROM order_help WHERE oid=? ORDER BY id DESC LIMIT 50',(oid,))]}
    if m=='POST' and p in ('payment-qr','deposit','order'):
     match=re.search(r'notiva_session=([a-f0-9]{64})',self.headers.get('Cookie',''))
     if self.headers.get('X-Notiva-Mini')=='1' or (match and c.execute('SELECT 1 FROM mini_sessions WHERE hash=?',(tokenhash(match[1]),)).fetchone()):raise Problem('Purchases and deposits are unavailable inside the Mini App',403)
-   if m=='GET' and p=='account':return {'user':self.publicuser(u),'orders':[dict(r) for r in c.execute('SELECT * FROM orders WHERE uid=? ORDER BY id DESC LIMIT 200',(uid,))],'deposits':[dict(r) for r in c.execute('SELECT id,uid,amount,utr,status,created FROM deposits WHERE uid=? ORDER BY id DESC LIMIT 200',(uid,))]}
+   if m=='POST' and p in ('save-draft','remove-draft'):
+    key=str(a.get('id',''))
+    if not re.fullmatch(r'[a-zA-Z0-9-]{16,80}',key):raise Problem('Invalid draft ID')
+    if p=='remove-draft':
+     c.execute('DELETE FROM order_drafts WHERE uid=? AND id=?',(uid,key))
+     return {'ok':True}
+    item=c.execute("SELECT * FROM services WHERE id=? AND active AND available AND lower(type)='default'",(str(a.get('service','')),)).fetchone()
+    if not item:raise Problem('This service is unavailable',409)
+    qty=a.get('qty');link=str(a.get('link','')).strip()
+    if type(qty)!=int or not item['min']<=qty<=item['max']:raise Problem('Choose a quantity within the service limits')
+    if len(link)>1000:raise Problem('The link is too long')
+    if c.execute('SELECT 1 FROM orders WHERE uid=? AND request_id=?',(uid,key)).fetchone():raise Problem('This draft has already been ordered',409)
+    existing=c.execute('SELECT 1 FROM order_drafts WHERE uid=? AND id=?',(uid,key)).fetchone()
+    if not existing and c.execute('SELECT count(*) FROM order_drafts WHERE uid=?',(uid,)).fetchone()[0]>=20:raise Problem('Remove a draft before saving another',409)
+    c.execute('INSERT OR REPLACE INTO order_drafts VALUES(?,?,?,?,?,?,?)',(uid,key,item['id'],item['alias'] or item['name'],link,qty,now()))
+    return {'ok':True}
+   if m=='POST' and p=='save-service':
+    service=str(a.get('service',''))
+    if not isinstance(a.get('saved'),bool):raise Problem('Choose save or remove')
+    if a['saved']:
+     if not c.execute('SELECT 1 FROM services WHERE id=? AND active AND available',(service,)).fetchone():raise Problem('Service unavailable',404)
+     c.execute('INSERT OR IGNORE INTO saved_services VALUES(?,?)',(uid,service))
+    else:c.execute('DELETE FROM saved_services WHERE uid=? AND service=?',(uid,service))
+    return {'ok':True}
+   if m=='GET' and p=='account':return {'drafts':[dict(r) for r in c.execute('SELECT id,service,name,link,qty,created FROM order_drafts WHERE uid=? ORDER BY created DESC,id',(uid,))],'saved':[r[0] for r in c.execute('SELECT service FROM saved_services WHERE uid=?',(uid,))],'ledger':[dict(r) for r in c.execute('SELECT amount,reason,created FROM ledger WHERE uid=? ORDER BY id DESC LIMIT 100',(uid,))],'user':self.publicuser(u),'orders':[dict(r) for r in c.execute('SELECT o.*, (SELECT reply IS NOT NULL FROM order_help h WHERE h.oid=o.id ORDER BY h.id DESC LIMIT 1) AS support_answered FROM orders o WHERE uid=? ORDER BY id DESC LIMIT 200',(uid,))],'deposits':[dict(r) for r in c.execute('SELECT id,uid,amount,utr,status,created,reviewed_at,review_note FROM deposits WHERE uid=? ORDER BY id DESC LIMIT 200',(uid,))]}
    if m=='POST' and p=='payment-seen':
     c.execute("UPDATE deposits SET celebrated=1 WHERE uid=? AND id=? AND status='Approved'",(uid,int(a['id'])))
     return {'ok':True}
    if m=='POST' and p=='notice-read':
     ids=a.get('ids',[]); valid={n['id'] for n in settings(c)['notices']}
-    if not isinstance(ids,list) or len(ids)>100:raise Problem('Invalid notices')
+    valid.update('account:'+n['id'] for n in account_updates(c,uid))
+    if not isinstance(ids,list) or len(ids)>160:raise Problem('Invalid notices')
     c.executemany('INSERT OR IGNORE INTO notice_reads VALUES(?,?)',[(uid,i) for i in ids if isinstance(i,str) and i in valid]);return {'ok':True}
    if m=='POST' and p=='payment-qr':
     amount=cents(a['amount']);conf=settings(c)
@@ -588,6 +707,7 @@ class Handler(BaseHTTPRequestHandler):
     if not name:raise Problem('Name required')
     phone=str(a.get('phone',u['phone'] or '')).strip()
     if phone and not re.fullmatch(r'\+?[0-9]{10,15}',phone):raise Problem('Invalid phone number')
+    if a.get('username') and a['username']!=u['username']:claim_username(c,uid,a['username'])
     consent=int(a.get('contact_consent') is True) if 'contact_consent' in a else u['contact_consent']
     username_consent=int(a.get('username_consent') is True) if 'username_consent' in a else u['username_consent']
     c.execute('UPDATE users SET name=?,phone=?,contact_consent=?,username_consent=? WHERE id=?',(name,phone,consent,username_consent,uid))
@@ -617,6 +737,7 @@ class Handler(BaseHTTPRequestHandler):
     if total!=a.get('quoted_cents'):raise Problem('Price changed; refresh services and retry',409)
     if not conf['provider_url'] or not conf['provider_key']:raise Problem('Provider not configured',503)
     oid=c.execute("INSERT INTO orders(uid,service,name,link,qty,total,status,created,request_id) VALUES(?,?,?,?,?,?,'Submitting',?,?)",(uid,s['id'],s['alias'] or s['name'],link,qty,total,now(),req)).lastrowid;credit(c,uid,-total,f'Order #{oid}')
+    c.execute('DELETE FROM order_drafts WHERE uid=? AND id=?',(uid,req))
     enqueue(c,f'🛒 NOTIVA • New order #{oid}\nUser #{uid}\nService: {s["alias"] or s["name"]}\nQuantity: {qty}\nTotal: ₹{total/100:.2f}\nStatus: Submitting — check admin dashboard')
    elif m=='POST' and p=='status':
     order=c.execute('SELECT * FROM orders WHERE id=? AND uid=?',(a['id'],uid)).fetchone()
@@ -642,6 +763,21 @@ class Handler(BaseHTTPRequestHandler):
    with db(True) as c:c.execute('UPDATE orders SET status=? WHERE id=?',(status,order['id']))
    return {'status':status}
  def admin(self,m,p,a):
+  if m=='GET' and p=='order-help':
+   query=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+   before=int(query.get('before',[0])[0]);answered=query.get('view',['pending'])[0]=='answered'
+   with db() as c:
+    rows=c.execute("""SELECT h.*,o.name FROM order_help h JOIN orders o ON o.id=h.oid
+       WHERE (h.reply IS NOT NULL)=? AND (?=0 OR h.id<?) ORDER BY h.id DESC LIMIT 31""",(answered,before,before)).fetchall()
+    return {'items':[dict(row) for row in rows[:30]],'more':len(rows)>30}
+  if m=='POST' and p=='answer-order':
+   reply=str(a.get('reply','')).strip()
+   if not 1<=len(reply)<=1200:raise Problem('Enter a reply of up to 1,200 characters')
+   with db(True) as c:
+    actor=self.session(c,admin=True)
+    changed=c.execute('UPDATE order_help SET reply=?,answered=?,actor=? WHERE id=? AND reply IS NULL',(reply,now(),actor['id'],int(a['id']))).rowcount
+    if not changed:raise Problem('Request was already answered or removed. Refresh the inbox.',409)
+    return {'ok':True}
   if m=='POST' and p=='reveal-secret':
    key=a.get('key')
    if key not in ('provider_key','telegram_token','telegram_admin_token','google_client_secret'):raise Problem('Unknown secret')
@@ -674,9 +810,23 @@ class Handler(BaseHTTPRequestHandler):
     tg_api(conf,'setMyCommands',commands=[{'command':k,'description':v} for k,v in CUSTOMER_COMMANDS])
    except Exception:raise Problem('Telegram menu setup failed',502)
    return {'ok':True}
+  if m=='GET' and p=='workload':
+   with db() as c:return admin_workload(c,now()-600)
   if m=='GET' and p=='dashboard':
    with db() as c:
-    conf=settings(c);conf['secret_status']={k:bool(conf[k]) for k in ('provider_key','telegram_token','telegram_admin_token','google_client_secret')};conf['provider_key']='' ;conf['key_configured']=bool(settings(c)['provider_key']);conf['telegram_configured']=bool(conf['telegram_admin_token'] and conf['telegram_chat_id']);conf['telegram_token']='';conf['telegram_admin_token']='';conf['google_configured']=google_config(conf);conf['google_client_secret']='';return {'config':conf,'services':catalog(c,True),'users':[dict(r) for r in c.execute('SELECT id,name,email,phone,role,balance,created,telegram_id,telegram_username FROM users ORDER BY id DESC')],'orders':[dict(r) for r in c.execute('SELECT o.*,u.email FROM orders o JOIN users u ON u.id=o.uid ORDER BY o.id DESC LIMIT 500')],'deposits':[dict(r) for r in c.execute('SELECT d.id,d.uid,d.amount,d.utr,d.status,d.created,(d.proof IS NOT NULL) AS has_proof,u.email FROM deposits d JOIN users u ON u.id=d.uid ORDER BY d.id DESC LIMIT 500')]}
+    c.execute('BEGIN')
+    query=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+    queue=query.get('queue',[''])[0];after=max(0,int(query.get('after',[0])[0]));cutoff=now()-600
+    orders_sql="SELECT o.*,u.email FROM orders o JOIN users u ON u.id=o.uid"
+    deposits_sql="SELECT d.id,d.uid,d.amount,d.utr,d.status,d.created,d.reviewed_at,d.review_note,(d.proof IS NOT NULL) AS has_proof,u.email FROM deposits d JOIN users u ON u.id=d.uid"
+    if queue=='orders':
+     orders=c.execute(orders_sql+" WHERE o.id>? AND (o.status='Needs review' OR (o.status='Submitting' AND o.created<=?)) ORDER BY o.id LIMIT 51",(after,cutoff)).fetchall()
+    else:orders=c.execute(orders_sql+" ORDER BY o.id DESC LIMIT 500").fetchall()
+    if queue=='payments':
+     deposits=c.execute(deposits_sql+" WHERE d.id>? AND d.status='Pending' ORDER BY d.id LIMIT 51",(after,)).fetchall()
+    else:deposits=c.execute(deposits_sql+" ORDER BY d.id DESC LIMIT 500").fetchall()
+    more=(queue=='orders' and len(orders)>50) or (queue=='payments' and len(deposits)>50)
+    conf=settings(c);conf['secret_status']={k:bool(conf[k]) for k in ('provider_key','telegram_token','telegram_admin_token','google_client_secret')};conf['provider_key']='' ;conf['key_configured']=bool(settings(c)['provider_key']);conf['telegram_configured']=bool(conf['telegram_admin_token'] and conf['telegram_chat_id']);conf['telegram_token']='';conf['telegram_admin_token']='';conf['google_configured']=google_config(conf);conf['google_client_secret']='';return {'config':conf,'services':catalog(c,True),'users':[dict(r) for r in c.execute('SELECT id,name,username,email,phone,role,balance,created,telegram_id,telegram_username FROM users ORDER BY id DESC')],'workload':admin_workload(c,cutoff),'queue_more':more,'orders':[dict(r) for r in (orders[:50] if queue=='orders' else orders)],'deposits':[dict(r) for r in (deposits[:50] if queue=='payments' else deposits)]}
   if m=='GET' and p.startswith('proof/'):
    with db() as c:
     d=c.execute('SELECT proof FROM deposits WHERE id=?',(int(p.split('/')[1]),)).fetchone()
@@ -805,7 +955,7 @@ class Handler(BaseHTTPRequestHandler):
     sid=str(a['id']);override=None if a.get('override','')=='' else str(decimalval(a['override'],'.01',100000000));alias=str(a.get('alias','')).strip()[:300];r=c.execute('UPDATE services SET active=?,override=?,alias=? WHERE id=?',(1 if a.get('active') is True else 0,override,alias,sid))
     if not r.rowcount:raise Problem('Service not found',404)
    elif p=='deposit':
-    actor=self.session(c,admin=True)['id'];deposit_decision(c,int(a['id']),a['decision'],actor,'web-deposit')
+    actor=self.session(c,admin=True)['id'];deposit_decision(c,int(a['id']),a['decision'],actor,'web-deposit',a.get('note',''))
    elif p=='review':
     order=c.execute('SELECT * FROM orders WHERE id=?',(a['id'],)).fetchone();decision=a['decision']
     if not order or order['status'] not in ('Needs review','Submitting') or (order['status']=='Submitting' and now()-order['created']<600) or decision not in ('Refunded','Submitted'):raise Problem('Only unresolved orders can be reviewed (submitting orders must be at least 10 minutes old)',409)
