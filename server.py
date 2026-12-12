@@ -28,6 +28,8 @@ def admin_bot(conf):
  return {**conf,'telegram_token':conf['telegram_admin_token'],'telegram_mini_enabled':False,'bot_role':'admin'}
 def customer_bot(conf):
  return {**conf,'telegram_controls':False,'bot_role':'customer'}
+PREMIUM_BRANDS={'chatgpt':'ChatGPT','youtube':'YouTube','spotify':'Spotify','canva':'Canva','adobe':'Adobe'}
+DEFAULT['premium_offers']={k:{'name':v+' Premium','description':'','price':0} for k,v in PREMIUM_BRANDS.items()}
 def settings(c,keys=None):
  if keys is None:return {**DEFAULT,**{r['key']:json.loads(r['value']) for r in c.execute('SELECT * FROM settings')}}
  keys=tuple(keys);return {**{k:DEFAULT[k] for k in keys},**{r['key']:json.loads(r['value']) for r in c.execute('SELECT * FROM settings WHERE key IN ('+','.join('?' for _ in keys)+')',keys)}}
@@ -43,6 +45,7 @@ def init():
   c.execute('CREATE UNIQUE INDEX IF NOT EXISTS users_username ON users(username)')
   c.execute("CREATE TABLE IF NOT EXISTS support_messages(id INTEGER PRIMARY KEY,uid INTEGER NOT NULL REFERENCES users(id),sender TEXT NOT NULL CHECK(sender IN ('customer','admin')),body TEXT NOT NULL,created INTEGER NOT NULL,read_by_admin INTEGER NOT NULL DEFAULT 0)")
   c.execute('CREATE INDEX IF NOT EXISTS support_owner ON support_messages(uid,id)')
+  c.execute("CREATE TABLE IF NOT EXISTS premium_requests(id INTEGER PRIMARY KEY,uid INTEGER NOT NULL REFERENCES users(id),brand TEXT NOT NULL,name TEXT NOT NULL,email TEXT NOT NULL,total INTEGER NOT NULL,status TEXT NOT NULL,created INTEGER NOT NULL,request_id TEXT NOT NULL, UNIQUE(uid,request_id))")
 
   c.execute('''CREATE TABLE IF NOT EXISTS ig_cases(id INTEGER PRIMARY KEY, uid INTEGER NOT NULL REFERENCES users(id), kind TEXT NOT NULL, handle TEXT NOT NULL, account_id TEXT NOT NULL, email TEXT NOT NULL, proof TEXT NOT NULL, total INTEGER NOT NULL, paid INTEGER NOT NULL, status TEXT NOT NULL, created INTEGER NOT NULL, request_id TEXT NOT NULL, UNIQUE(uid,request_id))''')
   c.execute("""CREATE TABLE IF NOT EXISTS phonepe_orders(
@@ -646,6 +649,8 @@ class Handler(BaseHTTPRequestHandler):
     age=30*86400 if a.get('remember') is True and u['role']=='user' else 604800
     t=secrets.token_hex(32);c.execute('DELETE FROM sessions WHERE expires<=?',(now(),));c.execute('INSERT INTO sessions VALUES(?,?,?)',(tokenhash(t),u['id'],now()+age));user=self.publicuser(u)
    self.reply({'user':user},cookie=self.cookie(t,age));return
+  if m=='GET' and p=='premium-offers':
+   with db() as c:return {'offers':settings(c)['premium_offers']}
   if m=='GET' and p=='ig-prices':
    with db() as c:return {'prices':settings(c)['ig_case_prices']}
   if m=='GET' and p=='public':
@@ -681,6 +686,21 @@ class Handler(BaseHTTPRequestHandler):
     if c.execute("SELECT COUNT(*) FROM support_messages WHERE uid=? AND sender='customer' AND created>?",(uid,now()-60)).fetchone()[0]>=5:raise Problem('Please wait before sending more messages',429)
     mid=c.execute("INSERT INTO support_messages(uid,sender,body,created) VALUES(?,'customer',?,?)",(uid,body,now())).lastrowid
     return {'id':mid}
+   if p=='premium-requests' and m=='GET':
+    return {'requests':[dict(r) for r in c.execute('SELECT id,brand,name,email,total,status,created FROM premium_requests WHERE uid=? ORDER BY id DESC LIMIT 100',(uid,))]}
+   if p=='premium-request' and m=='POST':
+    if u['role']!='user':raise Problem('Use a customer account',403)
+    req=str(a.get('request_id',''));brand=str(a.get('brand',''));email=str(a.get('email','')).strip().lower()
+    if not re.fullmatch(r'[A-Za-z0-9-]{16,80}',req):raise Problem('Invalid request ID')
+    old=c.execute('SELECT id,status FROM premium_requests WHERE uid=? AND request_id=?',(uid,req)).fetchone()
+    if old:return dict(old)
+    if brand not in PREMIUM_BRANDS or len(email)>254 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or a.get('owner') is not True:raise Problem('Enter your own valid email and confirm authorization')
+    offer=settings(c)['premium_offers'][brand];total=offer['price']
+    if total<500 or a.get('quoted_cents')!=total:raise Problem('Offer unavailable or price changed',409)
+    if c.execute("SELECT count(*) FROM premium_requests WHERE uid=? AND status='Pending'",(uid,)).fetchone()[0]>=10:raise Problem('Too many pending requests',409)
+    oid=c.execute("INSERT INTO premium_requests(uid,brand,name,email,total,status,created,request_id) VALUES(?,?,?,?,?,'Pending',?,?)",(uid,brand,offer['name'],email,total,now(),req)).lastrowid
+    credit(c,uid,-total,f'Premium request #{oid}');enqueue(c,f'New premium request #{oid} · {brand} · User #{uid} · Review in admin')
+    return {'id':oid,'status':'Pending'}
    if p=='ig-cases' and m=='GET':
     return {'cases':[dict(r) for r in c.execute('SELECT id,kind,handle,account_id,email,total,paid,status,created FROM ig_cases WHERE uid=? ORDER BY id DESC LIMIT 100',(uid,))]}
    if p=='ig-case' and m=='POST':
@@ -860,6 +880,23 @@ class Handler(BaseHTTPRequestHandler):
     c.execute("UPDATE support_messages SET read_by_admin=1 WHERE uid=? AND sender='customer' AND id<=?",(uid,int(a.get('through',0))))
     return {'ok':True}
 
+  if p=='premium-requests' and m=='GET':
+   with db() as c:return {'offers':settings(c)['premium_offers'],'requests':[dict(r) for r in c.execute('SELECT p.*,u.username FROM premium_requests p JOIN users u ON u.id=p.uid ORDER BY p.id DESC LIMIT 200')]}
+  if p=='premium-offers' and m=='POST':
+   with db(True) as c:
+    self.session(c,admin=True);offers=settings(c)['premium_offers'];brand=str(a.get('brand',''))
+    if brand not in PREMIUM_BRANDS:raise Problem('Invalid brand')
+    name=str(a.get('name','')).strip();description=str(a.get('description','')).strip();price=cents(a.get('price',0))
+    if not 1<=len(name)<=100 or len(description)>500 or not (price==0 or 500<=price<=10000000):raise Problem('Use a name, description up to 500 characters and price ₹5–₹100,000 (zero disables)')
+    if price and (a.get('authorized') is not True or not description):raise Problem('Confirm authorized fulfillment and specify plan duration and terms')
+    offers[brand]={'name':name,'description':description,'price':price};put(c,'premium_offers',offers);return {'ok':True}
+  if p=='premium-review' and m=='POST':
+   with db(True) as c:
+    actor=self.session(c,admin=True);r=c.execute('SELECT * FROM premium_requests WHERE id=?',(int(a['id']),)).fetchone();decision=str(a.get('decision',''))
+    if not r:raise Problem('Request not found',404)
+    if r['status']!='Pending' or decision not in ('Completed','Refunded'):raise Problem('Invalid status transition',409)
+    if decision=='Refunded':credit(c,r['uid'],r['total'],f'Premium request #{r["id"]} refund')
+    c.execute('UPDATE premium_requests SET status=? WHERE id=?',(decision,r['id']));c.execute('INSERT INTO admin_audit(actor,action,detail,created) VALUES(?,?,?,?)',(actor['id'],'premium-review',str(r['id'])+' '+decision,now()));return {'ok':True}
   if p=='ig-cases' and m=='GET':
    with db() as c:return {'prices':settings(c)['ig_case_prices'],'cases':[dict(r) for r in c.execute('SELECT i.id,i.uid,i.kind,i.handle,i.account_id,i.email,i.total,i.paid,i.status,i.created,u.username FROM ig_cases i JOIN users u ON u.id=i.uid ORDER BY i.id DESC LIMIT 200')]}
   if p=='ig-proof' and m=='POST':
