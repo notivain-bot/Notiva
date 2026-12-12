@@ -29,6 +29,7 @@ def admin_bot(conf):
 def customer_bot(conf):
  return {**conf,'telegram_controls':False,'bot_role':'customer'}
 PREMIUM_BRANDS={'chatgpt':'ChatGPT','youtube':'YouTube','spotify':'Spotify','canva':'Canva','adobe':'Adobe'}
+DEFAULT['ig_case_details']={'recovery':{'name':'Instagram Unban / Recovery Assistance','description':'Official appeal and recovery guidance for your own account'},'deactivation':{'name':'Instagram Ban / Own-account Deactivation Assistance','description':'Help deactivate or close your own account safely'},'management':{'name':'Instagram Page Management','description':'Profile optimization and content management for your own page'}}
 DEFAULT['premium_offers']={k:{'name':v+' Premium','description':'','price':0} for k,v in PREMIUM_BRANDS.items()}
 def settings(c,keys=None):
  if keys is None:return {**DEFAULT,**{r['key']:json.loads(r['value']) for r in c.execute('SELECT * FROM settings')}}
@@ -652,7 +653,7 @@ class Handler(BaseHTTPRequestHandler):
   if m=='GET' and p=='premium-offers':
    with db() as c:return {'offers':settings(c)['premium_offers']}
   if m=='GET' and p=='ig-prices':
-   with db() as c:return {'prices':settings(c)['ig_case_prices']}
+   with db() as c:return {'details':settings(c)['ig_case_details'],'prices':settings(c)['ig_case_prices']}
   if m=='GET' and p=='public':
    with db() as c:
     c.execute('BEGIN');conf=settings(c,('phone','email','notices','banner','brand','subtitle','upi_id','google_client_id','google_client_secret','google_redirect_uri','contact_alerts','payment_presets','payment_note','support_telegram','support_instagram','custom_categories'));u=self.session(c,False);rev=c.execute('SELECT rev FROM catalog_revision WHERE id=1').fetchone()[0]
@@ -889,7 +890,10 @@ class Handler(BaseHTTPRequestHandler):
     name=str(a.get('name','')).strip();description=str(a.get('description','')).strip();price=cents(a.get('price',0))
     if not 1<=len(name)<=100 or len(description)>500 or not (price==0 or 500<=price<=10000000):raise Problem('Use a name, description up to 500 characters and price ₹5–₹100,000 (zero disables)')
     if price and (a.get('authorized') is not True or not description):raise Problem('Confirm authorized fulfillment and specify plan duration and terms')
-    offers[brand]={'name':name,'description':description,'price':price};put(c,'premium_offers',offers);return {'ok':True}
+    banner_title=str(a.get('banner_title',offers[brand].get('banner_title',''))).strip();banner_text=str(a.get('banner_text',offers[brand].get('banner_text',''))).strip()
+    banner_visible=a.get('banner_visible',offers[brand].get('banner_visible',True))
+    if len(banner_title)>45 or len(banner_text)>100 or type(banner_visible) is not bool:raise Problem('Banner title max 45 characters; subtitle max 100')
+    offers[brand]={'name':name,'description':description,'price':price,'banner_title':banner_title,'banner_text':banner_text,'banner_visible':banner_visible};put(c,'premium_offers',offers);return {'ok':True}
   if p=='premium-review' and m=='POST':
    with db(True) as c:
     actor=self.session(c,admin=True);r=c.execute('SELECT * FROM premium_requests WHERE id=?',(int(a['id']),)).fetchone();decision=str(a.get('decision',''))
@@ -898,7 +902,7 @@ class Handler(BaseHTTPRequestHandler):
     if decision=='Refunded':credit(c,r['uid'],r['total'],f'Premium request #{r["id"]} refund')
     c.execute('UPDATE premium_requests SET status=? WHERE id=?',(decision,r['id']));c.execute('INSERT INTO admin_audit(actor,action,detail,created) VALUES(?,?,?,?)',(actor['id'],'premium-review',str(r['id'])+' '+decision,now()));return {'ok':True}
   if p=='ig-cases' and m=='GET':
-   with db() as c:return {'prices':settings(c)['ig_case_prices'],'cases':[dict(r) for r in c.execute('SELECT i.id,i.uid,i.kind,i.handle,i.account_id,i.email,i.total,i.paid,i.status,i.created,u.username FROM ig_cases i JOIN users u ON u.id=i.uid ORDER BY i.id DESC LIMIT 200')]}
+   with db() as c:return {'details':settings(c)['ig_case_details'],'prices':settings(c)['ig_case_prices'],'cases':[dict(r) for r in c.execute('SELECT i.id,i.uid,i.kind,i.handle,i.account_id,i.email,i.total,i.paid,i.status,i.created,u.username FROM ig_cases i JOIN users u ON u.id=i.uid ORDER BY i.id DESC LIMIT 200')]}
   if p=='ig-proof' and m=='POST':
    with db() as c:
     r=c.execute('SELECT proof FROM ig_cases WHERE id=?',(int(a['id']),)).fetchone()
@@ -908,7 +912,12 @@ class Handler(BaseHTTPRequestHandler):
    with db(True) as c:
     prices={k:cents(a[k]) if str(a[k]) not in ('0','0.0','0.00') else 0 for k in ('recovery','deactivation','management')}
     if any(v!=0 and not 1000<=v<=10000000 for v in prices.values()):raise Problem('Set ₹10–₹100,000 or zero to disable')
-    put(c,'ig_case_prices',prices);return {'ok':True}
+    details=settings(c)['ig_case_details']
+    for k in prices:
+     name=str(a.get(k+'_name',details[k]['name'])).strip();desc=str(a.get(k+'_description',details[k]['description'])).strip()
+     if not 1<=len(name)<=100 or not 1<=len(desc)<=500:raise Problem('Enter a service name (max 100) and description (max 500)')
+     details[k]={'name':name,'description':desc}
+    put(c,'ig_case_prices',prices);put(c,'ig_case_details',details);return {'ok':True}
   if p=='ig-review' and m=='POST':
    with db(True) as c:
     actor=self.session(c,admin=True);r=c.execute('SELECT * FROM ig_cases WHERE id=?',(int(a['id']),)).fetchone();decision=str(a['decision'])
