@@ -711,7 +711,7 @@ class Handler(BaseHTTPRequestHandler):
     old=c.execute('SELECT id,status FROM ig_cases WHERE uid=? AND request_id=?',(uid,req)).fetchone()
     if old:return dict(old)
     if kind not in ('recovery','deactivation','management') or a.get('owner') is not True:raise Problem('Confirm that you own or are authorized to manage this Instagram account')
-    if not re.fullmatch(r'[A-Za-z0-9._]{1,30}',handle) or not re.fullmatch(r'[0-9]{1,30}',account_id) or len(email)>254 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email):raise Problem('Enter a valid Instagram username, numeric account ID and email')
+    if not re.fullmatch(r'[A-Za-z0-9._]{1,30}',handle) or (account_id and not re.fullmatch(r'[0-9]{1,30}',account_id)) or len(email)>254 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email):raise Problem('Enter a valid Instagram username and email (account ID is optional)')
     proof,_=payment_proof(a.get('proof'))
     if not proof:raise Problem('Upload an account screenshot, hiding passwords, codes and private messages')
     total=int(settings(c)['ig_case_prices'].get(kind,0));advance=(total+1)//2
