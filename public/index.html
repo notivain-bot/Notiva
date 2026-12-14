@@ -419,13 +419,13 @@ function wallet46(el){
     }
     const r=await rec.promise
     if(!field.isConnected||version!==v||uid!==user?.id)return
-    if(r.amount!==amount||!r.qr.startsWith('data:image/png;base64,'))throw Error('Invalid checkout')
+    if(!r.uri?.startsWith('upi://pay?')||r.amount!==amount||!r.qr.startsWith('data:image/png;base64,'))throw Error('Invalid checkout')
     const im=new Image();im.alt='Pay '+rupee(amount/100);im.src=r.qr
     qr.replaceChildren(im);qr.href=r.uri;qr.target=r.uri.startsWith('https:')?'_blank':'_self';qr.rel='noopener noreferrer'
     live=r;paid.disabled=false
     if(resume46&&resume46.uid===uid)resume46.dep=r.id
     const watch=()=>{if(!field.isConnected||version!==v||!live)return
-     const state=account?.deposits?.find(x=>x.id===r.id)?.status
+     const state=paymentEvents.find(x=>x.id===r.id)?.status||account?.deposits?.find(x=>x.id===r.id)?.status
      if(state&&state!=='Pending'||rec.until<=Date.now()){
       memo46.delete(key);clear(state==='Approved'?'Payment confirmed':'QR closed');note.textContent=state==='Approved'?'Wallet updated.':'If you paid, check your balance before trying again.';return
      }
