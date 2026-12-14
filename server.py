@@ -877,6 +877,7 @@ class Handler(BaseHTTPRequestHandler):
     try:
      remote,uri,path=fp.create(amount)
      img=qrcode.make(uri);buf=io.BytesIO();img.save(buf,format='PNG')
+    except fp.NoDirect:raise Problem('PayZapi did not supply a direct UPI QR. No payment required.',502)
     except Exception:raise Problem('PayZapi checkout unavailable. Ask support to run Test saved API.',502)
     c.execute('BEGIN IMMEDIATE')
     if before!=fp.config() or c.execute('SELECT 1 FROM fp_sessions WHERE remote=?',(remote,)).fetchone() or c.execute('SELECT 1 FROM fp_payments WHERE remote=?',(remote,)).fetchone():raise Problem('Checkout changed or duplicate reference',409)
@@ -959,6 +960,26 @@ class Handler(BaseHTTPRequestHandler):
    return {'status':status}
  def admin(self,m,p,a):
   if p=='safety' and m=='POST':
+   if a.get('op')=='recheck':
+    remote=str(a.get('remote','')).strip()
+    key=tokenhash(fp.config()['secret'])
+    with db() as c:
+     actor=self.session(c,admin=True)['id']
+     row=c.execute('SELECT * FROM fp_payments WHERE remote=? AND status_path=?',(remote,fp.CHECK)).fetchone()
+     if not row:raise Problem('No matching PayZapi order in this database. Use the gateway order ID.')
+    try:event=fp.check(remote)
+    except Exception:raise Problem('PayZapi status lookup failed. Check the merchant account and key.')
+    with db(True) as c:
+     dep=c.execute('SELECT * FROM deposits WHERE id=?',(row['dep'],)).fetchone()
+     if not dep or dep['status'] not in ('Pending','Expired'):return dict(result=dep['status'] if dep else 'No deposit')
+     if key!=row['key_hash'] or key!=tokenhash(fp.config()['secret']):raise Problem('Key changed. Reconcile this payment with the gateway before crediting.')
+     utr=fp.receipt(event,remote,dep['amount'])
+     if not utr:
+      if event.get('status') in ('pending','expired'):return dict(result='PayZapi reports '+event['status']+'. No credit.')
+      return dict(result='Could not verify order ID, paid status, INR amount or 12-digit UTR. No credit.')
+     if dep['status']=='Expired':c.execute("UPDATE deposits SET status='Pending' WHERE id=?",(dep['id'],))
+     deposit_decision(c,dep['id'],'Approved',actor,'PayZapi','Admin recheck',utr)
+     return dict(result='Verified and credited to original wallet.')
    if a.get('op')=='diagnose':
     if not fp.active():raise Problem('Save the API key first')
     return {'result':fp.diagnose()}

@@ -30,31 +30,57 @@ def request(path,body=None):
  finally:conn.close()
 def exact(v,amount):
  return bool(re.fullmatch(r'[0-9]{1,9}(?:[.][0-9]{1,2}0*)?',str(v))) and Decimal(str(v))==Decimal(amount)/100
+class NoDirect(ValueError):pass
+def direct_uri(d,amount):
+ import io,base64
+ from PIL import Image
+ if not exact(d.get('payable_amount',amount/100),amount):raise ValueError()
+ def candidates(obj,depth=0):
+  if depth>4:return
+  if isinstance(obj,dict):
+   for k,v in obj.items():
+    if isinstance(v,(dict,list)):yield from candidates(v,depth+1)
+    if not isinstance(v,str):continue
+    if v.startswith('upi://pay?'):yield v
+    if v.startswith('https://quickchart.io/qr?'):
+     yield from url.parse_qs(url.urlsplit(v).query).get('text',[])
+    if v.startswith('data:image/png;base64,') or ('qr' in k.lower() and v.startswith('iVBOR')):
+     try:
+      import zxingcpp
+      im=Image.open(io.BytesIO(base64.b64decode(v.split(',')[-1],validate=True)),formats=['PNG'])
+      if max(im.size)>2048:continue
+      results=zxingcpp.read_barcodes(im.convert('L'),formats=zxingcpp.BarcodeFormat.QRCode)
+      if len(results)==1:yield results[0].text
+     except Exception:continue
+  elif isinstance(obj,list):
+   for it in obj:yield from candidates(it,depth+1)
+ for uri in candidates(d):
+  if not uri.startswith('upi://pay?') or len(uri)>1600:continue
+  q=url.parse_qs(url.urlsplit(uri).query,keep_blank_values=True)
+  if any(len(v)!=1 or k!=k.lower() for k,v in q.items() if k.lower() in ('am','cu','pa')):raise ValueError()
+  if not exact(q.get('am',[''])[0],amount) or q.get('cu',['INR'])!=['INR'] or not re.fullmatch(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9.-]+',q.get('pa',[''])[0]):raise ValueError()
+  if config()['secret'] and config()['secret'] in uri:raise ValueError()
+  return uri
+ raise NoDirect()
 def create(amount):
  d=request('/api/v1/create',dict(amount=amount/100,payment_provider='fampay',client_order_id='NV'+secrets.token_hex(12),expiry_minutes=20))
  order=d.get('order_id')
  if not isinstance(order,str) or not re.fullmatch('[a-zA-Z0-9_-]{1,128}',order):raise ValueError()
  if not exact(d.get('amount',amount/100),amount) or d.get('currency','INR')!='INR':raise ValueError()
- uri='https://payzapi.in/pay/'+order
- for k in ('upi_link','upi_url','upi_uri','upi_deeplink','deep_link','deeplink','payment_url'):
-  v=d.get(k)
-  if not isinstance(v,str) or not v.startswith('upi://pay?'):continue
-  q=url.parse_qs(url.urlsplit(v).query,keep_blank_values=True)
-  if len(q.get('am',[]))!=1 or not exact(q['am'][0],amount) or q.get('cu',['INR'])!=['INR'] or len(q.get('pa',[]))!=1 or '@' not in q['pa'][0]:raise ValueError()
-  uri=v;break
- if config()['secret'] in uri:raise ValueError()
+ uri=direct_uri(d,amount)
  return order,uri,CHECK
 def check(remote):
  return request(CHECK+'?'+url.urlencode(dict(order_id=remote)))
 def diagnose():
  try:r,uri,_=create(100)
+ except NoDirect:return 'No direct UPI link or readable UPI QR received. Hosted checkout blocked.'
  except Exception:return 'PayZapi create failed. Check API key, FamPay setup and connectivity.'
  try:d=check(r)
  except Exception:return 'Order created. Status lookup failed.'
- if d.get('order_id')!=r or d.get('status') not in ('pending','completed','expired') or not exact(d.get('amount',1),100):return 'Unexpected PayZapi status response.'
+ if d.get('order_id')!=r or d.get('status') not in ('pending','completed','paid','expired') or not exact(d.get('amount',1),100):return 'Unexpected PayZapi status response.'
  return 'Create and status lookup passed. No funds credited. QR type · '+('UPI' if uri.startswith('upi:') else 'hosted checkout')
 def receipt(d,remote,amount):
- if d.get('order_id')!=remote or d.get('status')!='completed' or d.get('currency','INR')!='INR' or not exact(d.get('amount'),amount):return
+ if d.get('order_id')!=remote or str(d.get('status')).lower() not in ('paid','completed') or d.get('currency','INR')!='INR' or not exact(d.get('amount'),amount) or not exact(d.get('payable_amount',d.get('amount')),amount):return
  utr=str(d.get('utr',''))
  if re.fullmatch('[0-9]{12}',utr):return utr
 def verify(remote,amount,status):
