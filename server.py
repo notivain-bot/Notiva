@@ -355,7 +355,7 @@ def deposit_decision(c,ident,decision,actor,source,note='',bank_reference=''):
  if not dep or dep['status']!='Pending' or decision not in ('Approved','Rejected'):raise Problem('Deposit already handled or invalid',409)
  if not isinstance(note,str) or len(note.strip())>240:raise Problem('Use a review note of up to 240 characters')
  automatic=c.execute('SELECT 1 FROM fp_payments WHERE dep=?',(ident,)).fetchone()
- if automatic and source!='Fampai':raise Problem('Gateway confirmation required',409)
+ if automatic and source!='PayZapi':raise Problem('Gateway confirmation required',409)
  if decision=='Approved' and (dep['payer_phone'] or automatic):
   ref=str(bank_reference).strip()
   if not re.fullmatch(r'[0-9]{12}',ref):raise Problem('Approve in web admin with the actual 12-digit bank reference')
@@ -583,7 +583,7 @@ class Handler(BaseHTTPRequestHandler):
  def run(self,method):
   path=urllib.parse.urlsplit(self.path).path
   try:
-   if path=='/api/fampai/callback':
+   if path=='/api/payzapi/callback':
     if method!='POST':raise Problem('POST required',405)
     size=int(self.headers.get('Content-Length','0'))
     if not 0<size<=32768:raise Problem('Invalid callback size',400)
@@ -865,7 +865,7 @@ class Handler(BaseHTTPRequestHandler):
        with db(True) as tx:
         if tx.execute('SELECT status FROM deposits WHERE id=?',(ident,)).fetchone()[0]=='Pending' and job['key_hash']==tokenhash(fp.config()['secret']):
          actor=tx.execute("SELECT min(id) FROM users WHERE role='admin'").fetchone()[0]
-         deposit_decision(tx,ident,'Approved',actor,'Fampai','Verified payment',utr)
+         deposit_decision(tx,ident,'Approved',actor,'PayZapi','Verified payment',utr)
     return dict(status=c.execute('SELECT status FROM deposits WHERE id=?',(ident,)).fetchone()[0])
    if m=='POST' and p=='payment-qr':
     amount=cents(a['amount']);conf=settings(c)
@@ -877,7 +877,7 @@ class Handler(BaseHTTPRequestHandler):
     try:
      remote,uri,path=fp.create(amount)
      img=qrcode.make(uri);buf=io.BytesIO();img.save(buf,format='PNG')
-    except Exception:raise Problem('Gateway did not return a supported checkout and verification URL. No payment requested.',502)
+    except Exception:raise Problem('PayZapi checkout unavailable. Ask support to run Test saved API.',502)
     c.execute('BEGIN IMMEDIATE')
     if before!=fp.config() or c.execute('SELECT 1 FROM fp_sessions WHERE remote=?',(remote,)).fetchone() or c.execute('SELECT 1 FROM fp_payments WHERE remote=?',(remote,)).fetchone():raise Problem('Checkout changed or duplicate reference',409)
     did=c.execute("INSERT INTO deposits(uid,amount,status,created) VALUES(?,?,'Pending',?)",(uid,amount,now())).lastrowid
@@ -966,16 +966,16 @@ class Handler(BaseHTTPRequestHandler):
     if storage.latest(DB)<now()-60:storage.backup(DB)
    if a.get('op')=='save':
     try:
-     create=fp.endpoint(a.get('create',''));status=fp.config()['status_url'] if create==fp.config()['create_url'] else ''
-    except (ValueError,TypeError,AttributeError):raise Problem('Use an HTTPS API URL on fampai.online')
-    active=auto=True
+     create=fp.endpoint(a.get('create',''));status=fp.CHECK
+    except (ValueError,TypeError,AttributeError):raise Problem('Use https://payzapi.in/api/v1')
+    active=a.get('active',True) is True;auto=True
     key=str(a.get('key','')).strip() or fp.config()['secret']
-    if active and not re.fullmatch('[A-Za-z0-9_-]{12,250}',key):raise Problem('Enter a valid gateway key')
+    if (active or key) and not re.fullmatch('[!-~]{12,512}',key):raise Problem('Enter a valid gateway key')
     with db(True) as c:
      actor=self.session(c,admin=True)
      c.execute('INSERT OR REPLACE INTO fp_config VALUES(1,?,?,?,?,?)',(key,create,status,active,auto))
      c.execute('INSERT INTO admin_audit(actor,action,detail,created) VALUES(?,?,?,?)',(actor['id'],'Gateway settings','Auto requested' if auto else 'Manual',now()))
-   v=fp.config();base='https://fampai.online'
+   v=fp.config();base=''
    mount=os.getenv('RAILWAY_VOLUME_MOUNT_PATH')
    return dict(saved=bool(v['secret']),create=base+v['create_url'],status=base+v['status_url'] if v['status_url'] else '',active=fp.active(),auto=fp.enabled(),last=storage.latest(DB),mounted=bool(mount and pathlib.Path(DB).resolve().is_relative_to(pathlib.Path(mount).resolve())))
 
@@ -1109,7 +1109,7 @@ class Handler(BaseHTTPRequestHandler):
      deposits=c.execute(deposits_sql+" WHERE d.id>? AND d.status='Pending' ORDER BY d.id LIMIT 51",(after,)).fetchall()
     else:deposits=c.execute(deposits_sql+" ORDER BY d.id DESC LIMIT 500").fetchall()
     more=(queue=='orders' and len(orders)>50) or (queue=='payments' and len(deposits)>50)
-    conf=settings(c);two=second(c);conf.update(panel2_url=two['provider_url'],panel2_fx=two['fx'],panel2_key='');conf['secret_status']={k:bool(conf[k]) for k in ('provider_key','telegram_token','telegram_admin_token','google_client_secret')};conf['provider_key']='' ;conf['key_configured']=bool(settings(c)['provider_key']);conf['telegram_configured']=bool(conf['telegram_admin_token'] and conf['telegram_chat_id']);conf['telegram_token']='';conf['telegram_admin_token']='';conf['google_configured']=google_config(conf);conf['google_client_secret']='';return {'fam':('Fampai' if fp.enabled() else 'Gateway offline'),'config':conf,'services':catalog(c,True),'users':[dict(r) for r in c.execute('SELECT id,name,username,email,phone,role,balance,created,telegram_id,telegram_username FROM users ORDER BY id DESC')],'workload':admin_workload(c,cutoff),'queue_more':more,'orders':[dict(r) for r in (orders[:50] if queue=='orders' else orders)],'deposits':[dict(r) for r in (deposits[:50] if queue=='payments' else deposits)]}
+    conf=settings(c);two=second(c);conf.update(panel2_url=two['provider_url'],panel2_fx=two['fx'],panel2_key='');conf['secret_status']={k:bool(conf[k]) for k in ('provider_key','telegram_token','telegram_admin_token','google_client_secret')};conf['provider_key']='' ;conf['key_configured']=bool(settings(c)['provider_key']);conf['telegram_configured']=bool(conf['telegram_admin_token'] and conf['telegram_chat_id']);conf['telegram_token']='';conf['telegram_admin_token']='';conf['google_configured']=google_config(conf);conf['google_client_secret']='';return {'fam':('PayZapi' if fp.enabled() else 'Gateway offline'),'config':conf,'services':catalog(c,True),'users':[dict(r) for r in c.execute('SELECT id,name,username,email,phone,role,balance,created,telegram_id,telegram_username FROM users ORDER BY id DESC')],'workload':admin_workload(c,cutoff),'queue_more':more,'orders':[dict(r) for r in (orders[:50] if queue=='orders' else orders)],'deposits':[dict(r) for r in (deposits[:50] if queue=='payments' else deposits)]}
   if m=='GET' and p.startswith('proof/'):
    with db() as c:
     d=c.execute('SELECT proof FROM deposits WHERE id=?',(int(p.split('/')[1]),)).fetchone()
@@ -1330,12 +1330,12 @@ def callback(raw,headers):
  with db(True) as c:
   row=c.execute("SELECT d.*,p.key_hash FROM fp_payments p JOIN deposits d ON p.dep=d.id WHERE p.remote=?",(remote,)).fetchone()
   if not row or row['key_hash']!=key_hash or key_hash!=tokenhash(fp.config()['secret']):raise Problem('Unknown payment',404)
-  utr=fp.receipt(event,remote,row['amount'])
+  utr=fp.receipt({'status':'completed',**event},remote,row['amount'])
   if not utr:raise Problem('Unconfirmed payment',422)
   if row['status']=='Approved' and row['utr']==utr:return {'ok':True}
   if row['created']<now()-1200:raise Problem('Expired payment',409)
   actor=c.execute("SELECT min(id) FROM users WHERE role='admin'").fetchone()[0]
-  deposit_decision(c,row['id'],'Approved',actor,'Fampai','Verified callback',utr)
+  deposit_decision(c,row['id'],'Approved',actor,'PayZapi','Verified callback',utr)
  return {'ok':True}
 def reconcile():
  while True:
@@ -1352,7 +1352,7 @@ def reconcile():
       with db(True) as c:
        if not fp.enabled() or job['key_hash']!=tokenhash(fp.config()['secret']):continue
        actor=c.execute("SELECT min(id) FROM users WHERE role='admin'").fetchone()[0]
-       deposit_decision(c,job['id'],'Approved',actor,'Fampai','Verified payment',utr)
+       deposit_decision(c,job['id'],'Approved',actor,'PayZapi','Verified payment',utr)
     except Exception:continue
   except Exception:pass
   time.sleep(20)
