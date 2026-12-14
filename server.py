@@ -40,7 +40,9 @@ def settings(c,keys=None):
  if keys is None:return {**DEFAULT,**{r['key']:json.loads(r['value']) for r in c.execute('SELECT * FROM settings')}}
  keys=tuple(keys);return {**{k:DEFAULT[k] for k in keys},**{r['key']:json.loads(r['value']) for r in c.execute('SELECT * FROM settings WHERE key IN ('+','.join('?' for _ in keys)+')',keys)}}
 def put(c,k,v):c.execute('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(k,json.dumps(v)))
+import storage
 def init():
+ storage.prepare(DB)
  pathlib.Path(DB).parent.mkdir(parents=True,exist_ok=True)
  with db() as c:
   c.execute('PRAGMA journal_mode=WAL');c.executescript('''CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,name TEXT,email TEXT UNIQUE,password TEXT,role TEXT DEFAULT 'user',balance INTEGER DEFAULT 0 CHECK(balance>=0),created INTEGER);CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY,uid INTEGER REFERENCES users(id),expires INTEGER);CREATE TABLE IF NOT EXISTS services(id TEXT PRIMARY KEY,name TEXT,category TEXT,platform TEXT,rate TEXT,min INTEGER,max INTEGER,type TEXT,active INTEGER DEFAULT 1,override TEXT,alias TEXT,available INTEGER DEFAULT 1);CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY,uid INTEGER REFERENCES users(id),service TEXT,name TEXT,link TEXT,qty INTEGER,total INTEGER,status TEXT,remote TEXT,created INTEGER,request_id TEXT, UNIQUE(uid,request_id));CREATE TABLE IF NOT EXISTS deposits(id INTEGER PRIMARY KEY,uid INTEGER REFERENCES users(id),amount INTEGER,utr TEXT UNIQUE,status TEXT,created INTEGER);CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY,uid INTEGER REFERENCES users(id),amount INTEGER,reason TEXT,created INTEGER);''')
@@ -67,6 +69,15 @@ def init():
   c.execute('CREATE INDEX IF NOT EXISTS orders_owner_id ON orders(uid,id)')
   c.execute('CREATE TABLE IF NOT EXISTS order_drafts(uid INTEGER REFERENCES users(id) ON DELETE CASCADE, id TEXT, service TEXT, name TEXT, link TEXT, qty INTEGER, created INTEGER, PRIMARY KEY(uid,id))')
   c.execute('CREATE TABLE IF NOT EXISTS saved_services(uid INTEGER REFERENCES users(id) ON DELETE CASCADE, service TEXT, PRIMARY KEY(uid,service))')
+  c.execute("CREATE TABLE IF NOT EXISTS fp_config(id INTEGER PRIMARY KEY,secret TEXT,create_url TEXT,status_url TEXT,active INTEGER,auto INTEGER)")
+  c.execute("CREATE TABLE IF NOT EXISTS fp_sessions(code TEXT PRIMARY KEY,remote TEXT UNIQUE,created INTEGER)")
+  c.execute("CREATE TABLE IF NOT EXISTS order_times(oid INTEGER PRIMARY KEY,service TEXT,duration INTEGER)")
+  c.execute("CREATE INDEX IF NOT EXISTS order_times_service ON order_times(service)")
+  c.execute("CREATE TABLE IF NOT EXISTS panel2(url TEXT,key TEXT,fx TEXT)")
+  if 'panel' not in [r[1] for r in c.execute('PRAGMA table_info(services)')]:c.execute('ALTER TABLE services ADD COLUMN panel INTEGER DEFAULT 1')
+  if 'eta' not in [r[1] for r in c.execute('PRAGMA table_info(services)')]:c.execute("ALTER TABLE services ADD COLUMN eta TEXT DEFAULT ''")
+  c.execute("CREATE TABLE IF NOT EXISTS famqr(code TEXT PRIMARY KEY,uid INTEGER,amount INTEGER,payee TEXT,started INTEGER,dep INTEGER UNIQUE)")
+  c.execute("CREATE TABLE IF NOT EXISTS fammatches(dep INTEGER PRIMARY KEY,utr TEXT UNIQUE,tx TEXT UNIQUE,mid TEXT UNIQUE)")
   cols={r['name'] for r in c.execute('PRAGMA table_info(deposits)')}
   if 'payer_phone' not in cols:c.execute('ALTER TABLE deposits ADD COLUMN payer_phone TEXT')
   if 'proof' not in cols:c.execute('ALTER TABLE deposits ADD COLUMN proof TEXT')
@@ -134,12 +145,13 @@ def decimalval(x,lo=0,hi=1000000):
  except:raise Problem('Invalid numeric value')
 def cents(x):return int((decimalval(x,0,10000000)*100).quantize(D(1),rounding=ROUND_HALF_UP))
 def sale(s,conf):
- return D(s['override']) if s['override'] is not None else (D(s['rate'])*D(conf['fx'])*(1+D(conf['markup_percent'])/100)+D(conf['markup_fixed'])).quantize(D('.01'),rounding=ROUND_CEILING)
+ return D(s['override']) if s['override'] is not None else (D(s['rate'])*(1 if s['panel']==2 else D(conf['fx']))*(1+D(conf['markup_percent'])/100)+D(conf['markup_fixed'])).quantize(D('.01'),rounding=ROUND_CEILING)
 def catalog(c,admin=False):
  conf=settings(c,('fx','markup_percent','markup_fixed')); out=[]
+ averages={r[0]:str(max(1,round(r[1]/60)))+' min (observed)' for r in c.execute('SELECT service,avg(duration) FROM order_times GROUP BY service HAVING count(*)>=3')}
  for s in c.execute('SELECT * FROM services'):
   if not admin and (not s['active'] or not s['available'] or s['type'].lower()!='default'):continue
-  price=sale(s,conf); item=dict(id=s['id'],name=s['alias'] or s['name'],platform=s['custom_platform'] or s['platform'],detail=s['category'],rate=float(price),min=s['min'],max=s['max'],custom_category=s['custom_category'],logo=s['logo'],manual=bool(s['manual']))
+  price=sale(s,conf); item=dict(eta=s['eta'] or averages.get(s['id'],''),id=s['id'],name=s['alias'] or s['name'],platform=s['custom_platform'] or s['platform'],detail=s['category'],rate=float(price),min=s['min'],max=s['max'],custom_category=s['custom_category'],logo=s['logo'],manual=bool(s['manual']))
   if admin:item.update(dict(s));item['selling_rate']=float(price);item['platform']=s['custom_platform'] or s['platform']
   out.append(item)
  return sorted(out,key=lambda x:(x.get('selling_rate',x['rate']),x['name']))
@@ -149,6 +161,9 @@ def platform(s):
   if term in s:return p
  if re.search(r'\bx\b',s):return 'Twitter / X'
  return 'Other'
+def second(c):
+ r=c.execute('SELECT * FROM panel2').fetchone()
+ return dict(provider_url=r['url'],provider_key=r['key'],fx=r['fx']) if r else dict(provider_url='',provider_key='',fx='1')
 def provider(conf,action,**args):
  url=urllib.parse.urlsplit(conf['provider_url']); key=conf['provider_key']
  if url.scheme!='https' or not url.hostname or url.username or url.password or url.fragment or not key:raise Problem('Configure a public HTTPS provider URL and API key',503)
@@ -673,7 +688,7 @@ class Handler(BaseHTTPRequestHandler):
     c.execute('BEGIN');conf=settings(c,('phone','email','notices','banner','brand','subtitle','upi_id','google_client_id','google_client_secret','google_redirect_uri','contact_alerts','payment_presets','payment_note','support_telegram','support_instagram','custom_categories'));u=self.session(c,False);rev=c.execute('SELECT rev FROM catalog_revision WHERE id=1').fetchone()[0]
     conf['notices']=[n for n in conf['notices'] if not n.get('expires_at') or n['expires_at']>now()]
     requested=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('rev',[''])[0]
-    result={'config':{**{k:conf[k] for k in ('phone','email','notices','banner','brand','subtitle')},'phonepe_ready':False,'upi_ready':bool(conf['upi_id']) and not False,'payment_presets':conf['payment_presets'],'payment_note':conf['payment_note'],'support_telegram':conf['support_telegram'],'support_instagram':conf['support_instagram'],'custom_categories':conf['custom_categories'],'google_ready':False,'contact_alerts':bool(conf['contact_alerts'])},'catalog_revision':rev,'user':self.publicuser(u),'read':[],'server_time':now(),'payment_events':[]}
+    result={'config':{**{k:conf[k] for k in ('phone','email','notices','banner','brand','subtitle')},'phonepe_ready':False,'fp_enabled':fp.active(),'upi_ready':bool(conf['upi_id']) and not False,'payment_presets':conf['payment_presets'],'payment_note':conf['payment_note'],'support_telegram':conf['support_telegram'],'support_instagram':conf['support_instagram'],'custom_categories':conf['custom_categories'],'google_ready':False,'contact_alerts':bool(conf['contact_alerts'])},'catalog_revision':rev,'user':self.publicuser(u),'read':[],'server_time':now(),'payment_events':[]}
     result['updates']=account_updates(c,u['id']) if u else []
     if u:
      ids=[n['id'] for n in conf['notices']]+['account:'+n['id'] for n in result['updates']]
@@ -782,7 +797,7 @@ class Handler(BaseHTTPRequestHandler):
      c.execute('INSERT OR IGNORE INTO saved_services VALUES(?,?)',(uid,service))
     else:c.execute('DELETE FROM saved_services WHERE uid=? AND service=?',(uid,service))
     return {'ok':True}
-   if m=='GET' and p=='account':return {'drafts':[dict(r) for r in c.execute('SELECT id,service,name,link,qty,created FROM order_drafts WHERE uid=? ORDER BY created DESC,id',(uid,))],'saved':[r[0] for r in c.execute('SELECT service FROM saved_services WHERE uid=?',(uid,))],'ledger':[dict(r) for r in c.execute('SELECT amount,reason,created FROM ledger WHERE uid=? ORDER BY id DESC LIMIT 100',(uid,))],'user':self.publicuser(u),'orders':[dict(r) for r in c.execute('SELECT o.*, (SELECT reply IS NOT NULL FROM order_help h WHERE h.oid=o.id ORDER BY h.id DESC LIMIT 1) AS support_answered FROM orders o WHERE uid=? ORDER BY id DESC LIMIT 200',(uid,))],'deposits':[dict(r) for r in c.execute('SELECT id,uid,amount,utr,payer_phone,status,created,reviewed_at,review_note FROM deposits WHERE uid=? ORDER BY id DESC LIMIT 200',(uid,))]}
+   if m=='GET' and p=='account':return {'drafts':[dict(r) for r in c.execute('SELECT id,service,name,link,qty,created FROM order_drafts WHERE uid=? ORDER BY created DESC,id',(uid,))],'saved':[r[0] for r in c.execute('SELECT service FROM saved_services WHERE uid=?',(uid,))],'ledger':[dict(r) for r in c.execute('SELECT amount,reason,created FROM ledger WHERE uid=? ORDER BY id DESC LIMIT 100',(uid,))],'user':self.publicuser(u),'orders':[dict(r) for r in c.execute('SELECT o.*, (SELECT eta FROM services WHERE id=o.service) AS eta, (SELECT reply IS NOT NULL FROM order_help h WHERE h.oid=o.id ORDER BY h.id DESC LIMIT 1) AS support_answered FROM orders o WHERE uid=? ORDER BY id DESC LIMIT 200',(uid,))],'deposits':[dict(r) for r in c.execute('SELECT id,uid,amount,utr,payer_phone,status,created,reviewed_at,review_note FROM deposits WHERE uid=? ORDER BY id DESC LIMIT 200',(uid,))]}
    if m=='POST' and p=='payment-seen':
     c.execute("UPDATE deposits SET celebrated=1 WHERE uid=? AND id=? AND status='Approved'",(uid,int(a['id'])))
     return {'ok':True}
@@ -795,8 +810,18 @@ class Handler(BaseHTTPRequestHandler):
     amount=cents(a['amount']);conf=settings(c)
     if not 500<=amount<=10000000:raise Problem('Enter ₹5 to ₹100,000')
     if not conf['upi_id']:raise Problem('UPI payment is not configured',503)
-    uri='upi://pay?'+urllib.parse.urlencode({'pa':conf['upi_id'],'pn':conf['upi_name'],'am':f'{D(amount)/100:.2f}','cu':'INR','tn':'NOTIVA wallet top-up'},quote_via=urllib.parse.quote)
-    img=qrcode.make(uri);buf=io.BytesIO();img.save(buf,format='PNG');return {'qr':'data:image/png;base64,'+base64.b64encode(buf.getvalue()).decode(),'uri':uri,'amount':amount,'payee':conf['upi_id']}
+    code='NV'+secrets.token_hex(10).upper()
+    c.execute('DELETE FROM famqr WHERE started<?',(now()-1200,))
+    c.execute('INSERT INTO famqr VALUES(?,?,?,?,?,NULL)',(code,uid,amount,conf['upi_id'].lower(),now()))
+    uri='upi://pay?'+urllib.parse.urlencode({'pa':conf['upi_id'],'pn':conf['upi_name'],'am':f'{D(amount)/100:.2f}','cu':'INR','tn':code},quote_via=urllib.parse.quote)
+    if fp.active():
+     if c.execute('SELECT count(*) FROM famqr WHERE uid=? AND started>?',(uid,now()-60)).fetchone()[0]>4:raise Problem('Please wait a minute',429)
+     c.commit()
+     try:
+      remote,uri=fp.create(amount,conf['upi_id'])
+      c.execute('INSERT INTO fp_sessions VALUES(?,?,?)',(code,remote,now()))
+     except Exception:raise Problem('Fampai checkout unavailable or response unrecognized. Check gateway before retrying.',502)
+    img=qrcode.make(uri);buf=io.BytesIO();img.save(buf,format='PNG');return {'code':code,'qr':'data:image/png;base64,'+base64.b64encode(buf.getvalue()).decode(),'uri':uri,'amount':amount,'payee':conf['upi_id']}
    if m=='POST' and p=='credentials':
     if u['role']!='user' or u['is_guest']:raise Problem('Create an account first',403)
     pw=str(a.get('password',''));old=str(a.get('current_password',''))
@@ -831,6 +856,8 @@ class Handler(BaseHTTPRequestHandler):
     if c.execute("SELECT COUNT(*) FROM deposits WHERE uid=? AND status='Pending'",(uid,)).fetchone()[0]>=10:raise Problem('Too many pending deposits',429)
     created=now()
     did=c.execute("INSERT INTO deposits(uid,amount,payer_phone,status,created) VALUES(?,?,?,'Pending',?)",(uid,amount,phone,created)).lastrowid
+    if a.get('code'):
+     if not c.execute("UPDATE famqr SET dep=? WHERE code=? AND uid=? AND amount=? AND dep IS NULL AND started>=?",(did,str(a['code']),uid,amount,now()-1200)).rowcount:raise Problem('QR expired or already submitted. Check payment history or contact support before paying again.')
     enqueue(c,f'💳 NOTIVA • Payment request #{did}\nUser #{uid}\nAmount: ₹{amount/100:.2f}\nPayment mobile: {phone}\nStatus: Pending — verify bank credit and approve with bank reference in web admin.',did)
     return {'ok':True,'id':did,'created':created,'review_by':created+600,'server_time':now()}
    if m=='POST' and p=='order':
@@ -845,6 +872,7 @@ class Handler(BaseHTTPRequestHandler):
     total=int((sale(s,conf)*qty/10).quantize(D(1),rounding=ROUND_CEILING));
     if total<=0:raise Problem('Invalid service price')
     if total!=a.get('quoted_cents'):raise Problem('Price changed; refresh services and retry',409)
+    if s['panel']==2:conf=second(c)
     if not s['manual'] and (not conf['provider_url'] or not conf['provider_key']):raise Problem('Provider not configured',503)
     oid=c.execute("INSERT INTO orders(uid,service,name,link,qty,total,status,created,request_id) VALUES(?,?,?,?,?,?,'Submitting',?,?)",(uid,s['id'],s['alias'] or s['name'],link,qty,total,now(),req)).lastrowid;credit(c,uid,-total,f'Order #{oid}')
     c.execute('DELETE FROM order_drafts WHERE uid=? AND id=?',(uid,req))
@@ -856,11 +884,11 @@ class Handler(BaseHTTPRequestHandler):
    elif m=='POST' and p=='status':
     order=c.execute('SELECT * FROM orders WHERE id=? AND uid=?',(a['id'],uid)).fetchone()
     if not order or not order['remote']:raise Problem('No provider order to refresh')
-    conf=settings(c)
+    conf=second(c) if c.execute('SELECT 1 FROM services WHERE id=? AND panel=2',(order['service'],)).fetchone() else settings(c)
    else:raise Problem('Not found',404)
   if p=='order':
    try:
-    resp=provider(conf,'add',service=s['id'],link=link,quantity=qty)
+    resp=provider(conf,'add',service=s['id'][4:] if s['panel']==2 else s['id'],link=link,quantity=qty)
     if not isinstance(resp,dict):raise RuntimeError()
     with db(True) as c:
      if c.execute('SELECT status FROM orders WHERE id=?',(oid,)).fetchone()['status']!='Submitting':raise RuntimeError('Order already resolved')
@@ -874,9 +902,31 @@ class Handler(BaseHTTPRequestHandler):
   if p=='status':
    resp=provider(conf,'status',order=order['remote']);status=str(resp.get('status',''))[:80] if isinstance(resp,dict) else ''
    if not status:raise Problem('Provider status unavailable',502)
-   with db(True) as c:c.execute('UPDATE orders SET status=? WHERE id=?',(status,order['id']))
+   with db(True) as c:
+    c.execute('UPDATE orders SET status=? WHERE id=?',(status,order['id']))
+    if status.lower()=='completed' and order['status'].lower()!='completed':
+     c.execute('INSERT OR IGNORE INTO order_times VALUES(?,?,?)',(order['id'],order['service'],now()-order['created']))
    return {'status':status}
  def admin(self,m,p,a):
+  if p=='safety' and m=='POST':
+   if a.get('op')=='backup':
+    if storage.latest(DB)<now()-60:storage.backup(DB)
+   if a.get('op')=='save':
+    try:
+     create=fp.endpoint(a.get('create',''));status=fp.endpoint(a['status']) if a.get('status') else ''
+    except (ValueError,TypeError,AttributeError):raise Problem('Use an HTTPS API URL on fampai.online')
+    active=a.get('active') is True;auto=a.get('auto') is True
+    key=str(a.get('key','')).strip() or fp.config()['secret']
+    if active and not re.fullmatch('[A-Za-z0-9_-]{12,250}',key):raise Problem('Enter a valid gateway key')
+    if auto and (not active or not status or status==create):raise Problem('Enable checkout and enter the separate payment status URL')
+    with db(True) as c:
+     actor=self.session(c,admin=True)
+     c.execute('INSERT OR REPLACE INTO fp_config VALUES(1,?,?,?,?,?)',(key,create,status,active,auto))
+     c.execute('INSERT INTO admin_audit(actor,action,detail,created) VALUES(?,?,?,?)',(actor['id'],'Gateway settings','Auto requested' if auto else 'Manual',now()))
+   v=fp.config();base='https://fampai.online'
+   mount=os.getenv('RAILWAY_VOLUME_MOUNT_PATH')
+   return dict(saved=bool(v['secret']),create=base+v['create_url'],status=base+v['status_url'] if v['status_url'] else '',active=fp.active(),auto=fp.enabled(),last=storage.latest(DB),mounted=bool(mount and pathlib.Path(DB).resolve().is_relative_to(pathlib.Path(mount).resolve())))
+
   if p=='support-inbox' and m=='GET':
    with db() as c:
     return {'threads':[dict(r) for r in c.execute("SELECT u.id,u.name,u.username,m.body,m.created,m.sender,(SELECT count(*) FROM support_messages x WHERE x.uid=u.id AND x.sender='customer' AND x.read_by_admin=0) unread FROM users u JOIN support_messages m ON m.id=(SELECT max(id) FROM support_messages WHERE uid=u.id) ORDER BY unread DESC,m.id DESC LIMIT 200")]}
@@ -999,7 +1049,7 @@ class Handler(BaseHTTPRequestHandler):
     query=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
     queue=query.get('queue',[''])[0];after=max(0,int(query.get('after',[0])[0]));cutoff=now()-600
     orders_sql="SELECT o.*,u.email FROM orders o JOIN users u ON u.id=o.uid"
-    deposits_sql="SELECT d.id,d.uid,d.amount,d.utr,d.payer_phone,d.status,d.created,d.reviewed_at,d.review_note,(d.proof IS NOT NULL) AS has_proof,u.email FROM deposits d JOIN users u ON u.id=d.uid"
+    deposits_sql="SELECT (SELECT utr FROM fammatches WHERE dep=d.id) AS matched,d.id,d.uid,d.amount,d.utr,d.payer_phone,d.status,d.created,d.reviewed_at,d.review_note,(d.proof IS NOT NULL) AS has_proof,u.email FROM deposits d JOIN users u ON u.id=d.uid"
     if queue=='orders':
      orders=c.execute(orders_sql+" WHERE o.id>? AND (o.status IN ('Needs review','Manual pending') OR (o.status='Submitting' AND o.created<=?)) ORDER BY o.id LIMIT 51",(after,cutoff)).fetchall()
     else:orders=c.execute(orders_sql+" ORDER BY o.id DESC LIMIT 500").fetchall()
@@ -1007,7 +1057,7 @@ class Handler(BaseHTTPRequestHandler):
      deposits=c.execute(deposits_sql+" WHERE d.id>? AND d.status='Pending' ORDER BY d.id LIMIT 51",(after,)).fetchall()
     else:deposits=c.execute(deposits_sql+" ORDER BY d.id DESC LIMIT 500").fetchall()
     more=(queue=='orders' and len(orders)>50) or (queue=='payments' and len(deposits)>50)
-    conf=settings(c);conf['secret_status']={k:bool(conf[k]) for k in ('provider_key','telegram_token','telegram_admin_token','google_client_secret')};conf['provider_key']='' ;conf['key_configured']=bool(settings(c)['provider_key']);conf['telegram_configured']=bool(conf['telegram_admin_token'] and conf['telegram_chat_id']);conf['telegram_token']='';conf['telegram_admin_token']='';conf['google_configured']=google_config(conf);conf['google_client_secret']='';return {'config':conf,'services':catalog(c,True),'users':[dict(r) for r in c.execute('SELECT id,name,username,email,phone,role,balance,created,telegram_id,telegram_username FROM users ORDER BY id DESC')],'workload':admin_workload(c,cutoff),'queue_more':more,'orders':[dict(r) for r in (orders[:50] if queue=='orders' else orders)],'deposits':[dict(r) for r in (deposits[:50] if queue=='payments' else deposits)]}
+    conf=settings(c);two=second(c);conf.update(panel2_url=two['provider_url'],panel2_fx=two['fx'],panel2_key='');conf['secret_status']={k:bool(conf[k]) for k in ('provider_key','telegram_token','telegram_admin_token','google_client_secret')};conf['provider_key']='' ;conf['key_configured']=bool(settings(c)['provider_key']);conf['telegram_configured']=bool(conf['telegram_admin_token'] and conf['telegram_chat_id']);conf['telegram_token']='';conf['telegram_admin_token']='';conf['google_configured']=google_config(conf);conf['google_client_secret']='';return {'fam':('Fampai polling configured' if fp.enabled() else 'Manual approval'),'config':conf,'services':catalog(c,True),'users':[dict(r) for r in c.execute('SELECT id,name,username,email,phone,role,balance,created,telegram_id,telegram_username FROM users ORDER BY id DESC')],'workload':admin_workload(c,cutoff),'queue_more':more,'orders':[dict(r) for r in (orders[:50] if queue=='orders' else orders)],'deposits':[dict(r) for r in (deposits[:50] if queue=='payments' else deposits)]}
   if m=='GET' and p.startswith('proof/'):
    with db() as c:
     d=c.execute('SELECT proof FROM deposits WHERE id=?',(int(p.split('/')[1]),)).fetchone()
@@ -1033,7 +1083,8 @@ class Handler(BaseHTTPRequestHandler):
    with db(True) as c:c.execute('UPDATE telegram_outbox SET attempts=0,next_try=?,error=NULL WHERE sent IS NULL',(now(),))
    return {'ok':True}
   if m=='POST' and p=='sync':
-   with db() as c:conf=settings(c)
+   panel=2 if a.get('panel')==2 else 1
+   with db() as c:conf=second(c) if panel==2 else settings(c);base=settings(c)['fx']
    items=provider(conf,'services')
    if not isinstance(items,list) or not items:raise Problem('Provider returned no service list',502)
    parsed=[]
@@ -1041,17 +1092,30 @@ class Handler(BaseHTTPRequestHandler):
     try:
      sid=str(s['service']);name=str(s['name'])[:300];cat=str(s.get('category',''))[:200];rate=str(decimalval(s['rate'],'.000001',10000000));mi=int(s['min']);ma=int(s['max']);typ=str(s.get('type','Default'))[:100]
      if not sid or sid.startswith('manual-') or len(sid)>100 or not 1<=mi<=ma<=100000000:continue
-     parsed.append((sid,name,cat,platform(cat+' '+name),rate,mi,ma,typ))
+     if sid.startswith('p2::'):continue
+     if panel==2:
+      sid='p2::'+sid
+      rate=str(D(rate)*D(conf['fx']))
+     eta=next((str(s[k]).strip()[:75] for k in ('average_time','avg_time','estimated_time','eta','completion_time') if s.get(k)), '')
+     parsed.append((sid,name,cat,platform(cat+' '+name),rate,mi,ma,typ,panel,eta))
     except (Problem,ValueError,KeyError,TypeError):continue
    if not parsed:raise Problem('No compatible services found',502)
    with db(True) as c:
-    c.execute('UPDATE services SET available=0 WHERE manual=0')
-    c.executemany('INSERT INTO services(id,name,category,platform,rate,min,max,type) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,category=excluded.category,platform=excluded.platform,rate=excluded.rate,min=excluded.min,max=excluded.max,type=excluded.type,available=1',parsed)
+    if any(c.execute('SELECT 1 FROM services WHERE id=? AND panel<>?',(r[0],panel)).fetchone() for r in parsed):raise Problem('Conflicting legacy service ID')
+    c.execute('UPDATE services SET available=0 WHERE manual=0 AND panel=?',(panel,))
+    c.executemany('INSERT INTO services(id,name,category,platform,rate,min,max,type,panel,eta) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,category=excluded.category,platform=excluded.platform,rate=excluded.rate,min=excluded.min,max=excluded.max,type=excluded.type,eta=excluded.eta,available=1',parsed)
    return {'count':len(parsed)}
   if m!='POST':raise Problem('Not found',404)
   with db(True) as c:
    if p=='settings':
     old=settings(c)
+    if 'panel2_url' in a and str(a['panel2_url']).strip():
+     two=second(c);url=str(a['panel2_url']).strip();key=str(a.get('panel2_key','')).strip() or two['provider_key']
+     fx=str(decimalval(a.get('panel2_fx') or '1','.000001',1000000))
+     if not key or not url.startswith('https://') or len(key)>2000 or len(url)>1000:raise Problem('Enter Panel 2 HTTPS URL and key')
+     if two['provider_url'] and two['provider_url']!=url:raise Problem('Panel 2 URL locked to preserve order routing')
+     c.execute('DELETE FROM panel2');c.execute('INSERT INTO panel2 VALUES(?,?,?)',(url,key,fx))
+     if fx!=two['fx']:c.execute('UPDATE services SET available=0 WHERE panel=2')
     for k in ('telegram_mini_enabled','telegram_controls','visitor_summary','visitor_alerts'):
      if k in a:put(c,k,a[k] is True)
     if 'telegram_app_url' in a:
@@ -1119,7 +1183,7 @@ class Handler(BaseHTTPRequestHandler):
       u=urllib.parse.urlsplit(val)
       if u.scheme!='https' or not u.hostname or u.username or u.password or u.fragment or u.port not in (None,443):raise Problem('Use a public HTTPS API URL')
       if old[k]!=val and c.execute('SELECT 1 FROM orders WHERE remote IS NOT NULL OR status IN (\'Submitting\',\'Needs review\') LIMIT 1').fetchone():raise Problem('Cannot switch provider URL while existing provider orders are stored')
-     if k=='provider_url' and old[k]!=val:c.execute('UPDATE services SET available=0 WHERE manual=0')
+     if k=='provider_url' and old[k]!=val:c.execute('UPDATE services SET available=0 WHERE manual=0 AND panel=1')
      put(c,k,val)
     for k,lo,hi in [('fx','.000001',100000),('markup_percent',0,10000),('markup_fixed',0,1000000)]:
      if k in a:put(c,k,str(decimalval(a[k],lo,hi)))
@@ -1199,5 +1263,31 @@ class Handler(BaseHTTPRequestHandler):
    else:raise Problem('Not found',404)
    actor=self.session(c,admin=True);c.execute('INSERT INTO admin_audit(actor,action,detail,created) VALUES(?,?,?,?)',(actor['id'],p,str(a.get('id',''))[:100],now()))
    return {'ok':True}
+import fp
+def readfp():
+ with db() as c:
+  r=c.execute('SELECT * FROM fp_config WHERE id=1').fetchone()
+  return dict(r) if r else None
+fp.reader=readfp
+def reconcile():
+ while True:
+  try:
+   if not fp.enabled():time.sleep(5);continue
+   with db() as c:
+    jobs=c.execute("SELECT f.remote,d.id,d.amount FROM fp_sessions f JOIN famqr q ON q.code=f.code JOIN deposits d ON d.id=q.dep WHERE d.status='Pending' AND f.created>? ORDER BY f.created DESC",(now()-1200,)).fetchall()
+   for job in jobs:
+    try:
+     utr=fp.verify(job['remote'],job['amount'])
+     if utr:
+      with db(True) as c:
+       if not fp.enabled():continue
+       actor=c.execute("SELECT min(id) FROM users WHERE role='admin'").fetchone()[0]
+       deposit_decision(c,job['id'],'Approved',actor,'Fampai','Verified payment',utr)
+    except Exception:continue
+  except Exception:pass
+  time.sleep(20)
 if __name__=='__main__':
- init();threading.Thread(target=telegram_worker,daemon=True).start();threading.Thread(target=tg_poll,args=('admin',),daemon=True).start();port=int(os.environ.get('PORT','8080'));print(f'NOTIVA listening on {port}',flush=True);ThreadingHTTPServer((os.environ.get('HOST','0.0.0.0'),port),Handler).serve_forever()
+ init()
+ threading.Thread(target=reconcile,daemon=True).start()
+ threading.Thread(target=storage.periodic,args=(DB,),daemon=True).start()
+ threading.Thread(target=telegram_worker,daemon=True).start();threading.Thread(target=tg_poll,args=('admin',),daemon=True).start();port=int(os.environ.get('PORT','8080'));print(f'NOTIVA listening on {port}',flush=True);ThreadingHTTPServer((os.environ.get('HOST','0.0.0.0'),port),Handler).serve_forever()
