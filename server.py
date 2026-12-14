@@ -35,7 +35,38 @@ IG_KINDS=('recovery','deactivation','management')+AGE_KINDS
 for k in AGE_KINDS:
  DEFAULT['ig_case_prices'][k]=0
  DEFAULT['ig_case_details'][k]={'name':'Instagram '+k[3:]+' account assistance','description':'Help with your own existing Instagram account created in '+k[3:]+'. No account transfers or sales.'}
-DEFAULT['premium_offers']={k:{'name':v+' Premium','description':'','price':0} for k,v in PREMIUM_BRANDS.items()}
+BENEFITS={
+ 'chatgpt':'Turn notes into polished drafts, explore spreadsheets and get help with code. Paid plans can include higher usage limits and more access to advanced tools.',
+ 'youtube':'Watch videos without ad breaks, keep audio playing while using other apps and download videos for offline viewing. YouTube Premium also includes YouTube Music Premium.',
+ 'spotify':'Listen to music without ad breaks, choose your next track and download playlists for offline listening.',
+ 'canva':'Design posts and thumbnails with premium templates, remove backgrounds and resize designs for different platforms. Keep your colours and fonts together in Brand Kit.',
+ 'adobe':'Edit photos, create graphics or cut videos with the Adobe apps included in your plan. Check which apps and storage allowance are included before ordering.'
+}
+DEFAULT['premium_offers']={k:{'name':v+' Premium','description':BENEFITS[k],'price':0} for k,v in PREMIUM_BRANDS.items()}
+OLD_IG={k:v['description'] for k,v in DEFAULT['ig_case_details'].items()}
+IG_COPY={
+ 'recovery':'We help you contact Instagram Support through the official appeal process, explain the suspension and prepare a request to restore your account. Instagram makes the final decision. Reinstatement is not guaranteed.',
+ 'deactivation':'Want to take your own account offline? We guide you through temporary deactivation or permanent closure and help you contact Instagram Support if you cannot access the account.',
+ 'management':'Get a profile review, a clearer bio and a posting plan tailored to your audience. We help you organise highlights and plan content for your page.'
+}
+for k in AGE_KINDS:
+ IG_COPY[k]=f"Created your Instagram account in {k[3:]}? We help you check recovery options, prepare ownership details and secure your profile after you regain access. For your own account only."
+for k,v in IG_COPY.items():DEFAULT['ig_case_details'][k]['description']=v
+
+def seed_copy(c):
+ offers=settings(c)['premium_offers']
+ for brand,base in DEFAULT['premium_offers'].items():
+  offer={**base,**offers.get(brand,{})}
+  if not str(offer.get('description') or '').strip():offer['description']=base['description']
+  offers[brand]=offer
+ put(c,'premium_offers',offers)
+ details=settings(c)['ig_case_details']
+ for k,copy in IG_COPY.items():
+  if not details[k].get('description') or details[k]['description']==OLD_IG[k]:details[k]['description']=copy
+ put(c,'ig_case_details',details)
+
+def with_benefits(conf):
+ return {k:{**o,'benefits':BENEFITS[k]} for k,o in conf['premium_offers'].items() if k in BENEFITS}
 def settings(c,keys=None):
  if keys is None:return {**DEFAULT,**{r['key']:json.loads(r['value']) for r in c.execute('SELECT * FROM settings')}}
  keys=tuple(keys);return {**{k:DEFAULT[k] for k in keys},**{r['key']:json.loads(r['value']) for r in c.execute('SELECT * FROM settings WHERE key IN ('+','.join('?' for _ in keys)+')',keys)}}
@@ -69,6 +100,7 @@ def init():
   c.execute('CREATE INDEX IF NOT EXISTS orders_owner_id ON orders(uid,id)')
   c.execute('CREATE TABLE IF NOT EXISTS order_drafts(uid INTEGER REFERENCES users(id) ON DELETE CASCADE, id TEXT, service TEXT, name TEXT, link TEXT, qty INTEGER, created INTEGER, PRIMARY KEY(uid,id))')
   c.execute('CREATE TABLE IF NOT EXISTS saved_services(uid INTEGER REFERENCES users(id) ON DELETE CASCADE, service TEXT, PRIMARY KEY(uid,service))')
+  c.execute("CREATE TABLE IF NOT EXISTS fp_payments(dep INTEGER PRIMARY KEY,remote TEXT UNIQUE,status_path TEXT,key_hash TEXT)")
   c.execute("CREATE TABLE IF NOT EXISTS fp_config(id INTEGER PRIMARY KEY,secret TEXT,create_url TEXT,status_url TEXT,active INTEGER,auto INTEGER)")
   c.execute("CREATE TABLE IF NOT EXISTS fp_sessions(code TEXT PRIMARY KEY,remote TEXT UNIQUE,created INTEGER)")
   c.execute("CREATE TABLE IF NOT EXISTS order_times(oid INTEGER PRIMARY KEY,service TEXT,duration INTEGER)")
@@ -119,6 +151,7 @@ def init():
   if 'pre_id' not in {r['name'] for r in c.execute('PRAGMA table_info(star_invoices)')}:c.execute('ALTER TABLE star_invoices ADD COLUMN pre_id TEXT')
   for key in ('ig_case_prices','ig_case_details'):
    put(c,key,{**DEFAULT[key],**settings(c)[key]})
+  seed_copy(c)
   put(c,'stars_enabled',False)
   put(c,'telegram_mini_enabled',False)
   put(c,'telegram_token','')
@@ -321,7 +354,9 @@ def deposit_decision(c,ident,decision,actor,source,note='',bank_reference=''):
  dep=c.execute('SELECT * FROM deposits WHERE id=?',(ident,)).fetchone()
  if not dep or dep['status']!='Pending' or decision not in ('Approved','Rejected'):raise Problem('Deposit already handled or invalid',409)
  if not isinstance(note,str) or len(note.strip())>240:raise Problem('Use a review note of up to 240 characters')
- if decision=='Approved' and dep['payer_phone']:
+ automatic=c.execute('SELECT 1 FROM fp_payments WHERE dep=?',(ident,)).fetchone()
+ if automatic and source!='Fampai':raise Problem('Gateway confirmation required',409)
+ if decision=='Approved' and (dep['payer_phone'] or automatic):
   ref=str(bank_reference).strip()
   if not re.fullmatch(r'[0-9]{12}',ref):raise Problem('Approve in web admin with the actual 12-digit bank reference')
   if c.execute('SELECT 1 FROM deposits WHERE utr=? AND id<>?',(ref,ident)).fetchone():raise Problem('Bank reference already used',409)
@@ -680,7 +715,7 @@ class Handler(BaseHTTPRequestHandler):
     t=secrets.token_hex(32);c.execute('DELETE FROM sessions WHERE expires<=?',(now(),));c.execute('INSERT INTO sessions VALUES(?,?,?)',(tokenhash(t),u['id'],now()+age));user=self.publicuser(u)
    self.reply({'user':user},cookie=self.cookie(t,age));return
   if m=='GET' and p=='premium-offers':
-   with db() as c:return {'offers':settings(c)['premium_offers']}
+   with db() as c:return {'offers':with_benefits(settings(c))}
   if m=='GET' and p=='ig-prices':
    with db() as c:return {'details':settings(c)['ig_case_details'],'prices':settings(c)['ig_case_prices']}
   if m=='GET' and p=='public':
@@ -688,7 +723,7 @@ class Handler(BaseHTTPRequestHandler):
     c.execute('BEGIN');conf=settings(c,('phone','email','notices','banner','brand','subtitle','upi_id','google_client_id','google_client_secret','google_redirect_uri','contact_alerts','payment_presets','payment_note','support_telegram','support_instagram','custom_categories'));u=self.session(c,False);rev=c.execute('SELECT rev FROM catalog_revision WHERE id=1').fetchone()[0]
     conf['notices']=[n for n in conf['notices'] if not n.get('expires_at') or n['expires_at']>now()]
     requested=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('rev',[''])[0]
-    result={'config':{**{k:conf[k] for k in ('phone','email','notices','banner','brand','subtitle')},'phonepe_ready':False,'fp_enabled':fp.active(),'upi_ready':bool(conf['upi_id']) and not False,'payment_presets':conf['payment_presets'],'payment_note':conf['payment_note'],'support_telegram':conf['support_telegram'],'support_instagram':conf['support_instagram'],'custom_categories':conf['custom_categories'],'google_ready':False,'contact_alerts':bool(conf['contact_alerts'])},'catalog_revision':rev,'user':self.publicuser(u),'read':[],'server_time':now(),'payment_events':[]}
+    result={'config':{**{k:conf[k] for k in ('phone','email','notices','banner','brand','subtitle')},'phonepe_ready':False,'fp_enabled':fp.active(),'upi_ready':fp.active(),'payment_presets':conf['payment_presets'],'payment_note':conf['payment_note'],'support_telegram':conf['support_telegram'],'support_instagram':conf['support_instagram'],'custom_categories':conf['custom_categories'],'google_ready':False,'contact_alerts':bool(conf['contact_alerts'])},'catalog_revision':rev,'user':self.publicuser(u),'read':[],'server_time':now(),'payment_events':[]}
     result['updates']=account_updates(c,u['id']) if u else []
     if u:
      ids=[n['id'] for n in conf['notices']]+['account:'+n['id'] for n in result['updates']]
@@ -809,19 +844,19 @@ class Handler(BaseHTTPRequestHandler):
    if m=='POST' and p=='payment-qr':
     amount=cents(a['amount']);conf=settings(c)
     if not 500<=amount<=10000000:raise Problem('Enter ₹5 to ₹100,000')
-    if not conf['upi_id']:raise Problem('UPI payment is not configured',503)
-    code='NV'+secrets.token_hex(10).upper()
-    c.execute('DELETE FROM famqr WHERE started<?',(now()-1200,))
-    c.execute('INSERT INTO famqr VALUES(?,?,?,?,?,NULL)',(code,uid,amount,conf['upi_id'].lower(),now()))
-    uri='upi://pay?'+urllib.parse.urlencode({'pa':conf['upi_id'],'pn':conf['upi_name'],'am':f'{D(amount)/100:.2f}','cu':'INR','tn':code},quote_via=urllib.parse.quote)
-    if fp.active():
-     if c.execute('SELECT count(*) FROM famqr WHERE uid=? AND started>?',(uid,now()-60)).fetchone()[0]>4:raise Problem('Please wait a minute',429)
-     c.commit()
-     try:
-      remote,uri=fp.create(amount,conf['upi_id'])
-      c.execute('INSERT INTO fp_sessions VALUES(?,?,?)',(code,remote,now()))
-     except Exception:raise Problem('Fampai checkout unavailable or response unrecognized. Check gateway before retrying.',502)
-    img=qrcode.make(uri);buf=io.BytesIO();img.save(buf,format='PNG');return {'code':code,'qr':'data:image/png;base64,'+base64.b64encode(buf.getvalue()).decode(),'uri':uri,'amount':amount,'payee':conf['upi_id']}
+    if not fp.active():raise Problem('Gateway not configured',503)
+    if c.execute("SELECT count(*) FROM deposits WHERE uid=? AND created>?",(uid,now()-600)).fetchone()[0]>=5:raise Problem('Too many checkouts. Please wait.',429)
+    before=fp.config()
+    c.commit()
+    try:
+     remote,uri,path=fp.create(amount)
+     img=qrcode.make(uri);buf=io.BytesIO();img.save(buf,format='PNG')
+    except Exception:raise Problem('Gateway did not return a supported checkout and verification URL. No payment requested.',502)
+    c.execute('BEGIN IMMEDIATE')
+    if before!=fp.config() or c.execute('SELECT 1 FROM fp_sessions WHERE remote=?',(remote,)).fetchone() or c.execute('SELECT 1 FROM fp_payments WHERE remote=?',(remote,)).fetchone():raise Problem('Checkout changed or duplicate reference',409)
+    did=c.execute("INSERT INTO deposits(uid,amount,status,created) VALUES(?,?,'Pending',?)",(uid,amount,now())).lastrowid
+    c.execute('INSERT INTO fp_payments VALUES(?,?,?,?)',(did,remote,path,tokenhash(before['secret'])))
+    return dict(id=did,qr='data:image/png;base64,'+base64.b64encode(buf.getvalue()).decode(),uri=uri,amount=amount)
    if m=='POST' and p=='credentials':
     if u['role']!='user' or u['is_guest']:raise Problem('Create an account first',403)
     pw=str(a.get('password',''));old=str(a.get('current_password',''))
@@ -848,18 +883,7 @@ class Handler(BaseHTTPRequestHandler):
     c.execute('UPDATE users SET name=?,phone=?,contact_consent=?,username_consent=? WHERE id=?',(name,phone,consent,username_consent,uid))
     if (consent and (phone!=u['phone'] or not u['contact_consent'])) or (username_consent and not u['username_consent']):login_alert(c,c.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone(),'Contact preferences updated')
     return {'ok':True}
-   if m=='POST' and p=='deposit':
-    amount=cents(a['amount']);phone=str(a.get('payer_phone') or '').strip()
-    if not 500<=amount<=10000000:raise Problem('Enter ₹5 to ₹100,000')
-    if not re.fullmatch(r'[6-9][0-9]{9}',phone):raise Problem('Enter the 10-digit mobile number used for payment')
-    if not settings(c)['upi_id']:raise Problem('UPI payment is not configured')
-    if c.execute("SELECT COUNT(*) FROM deposits WHERE uid=? AND status='Pending'",(uid,)).fetchone()[0]>=10:raise Problem('Too many pending deposits',429)
-    created=now()
-    did=c.execute("INSERT INTO deposits(uid,amount,payer_phone,status,created) VALUES(?,?,?,'Pending',?)",(uid,amount,phone,created)).lastrowid
-    if a.get('code'):
-     if not c.execute("UPDATE famqr SET dep=? WHERE code=? AND uid=? AND amount=? AND dep IS NULL AND started>=?",(did,str(a['code']),uid,amount,now()-1200)).rowcount:raise Problem('QR expired or already submitted. Check payment history or contact support before paying again.')
-    enqueue(c,f'💳 NOTIVA • Payment request #{did}\nUser #{uid}\nAmount: ₹{amount/100:.2f}\nPayment mobile: {phone}\nStatus: Pending — verify bank credit and approve with bank reference in web admin.',did)
-    return {'ok':True,'id':did,'created':created,'review_by':created+600,'server_time':now()}
+   if m=='POST' and p=='deposit':raise Problem('Manual deposits disabled',410)
    if m=='POST' and p=='order':
     req=str(a['request_id']);
     if not re.fullmatch(r'[a-zA-Z0-9-]{16,80}',req):raise Problem('Invalid request ID')
@@ -913,12 +937,11 @@ class Handler(BaseHTTPRequestHandler):
     if storage.latest(DB)<now()-60:storage.backup(DB)
    if a.get('op')=='save':
     try:
-     create=fp.endpoint(a.get('create',''));status=fp.endpoint(a['status']) if a.get('status') else ''
+     create=fp.endpoint(a.get('create',''));status=fp.config()['status_url'] if create==fp.config()['create_url'] else ''
     except (ValueError,TypeError,AttributeError):raise Problem('Use an HTTPS API URL on fampai.online')
-    active=a.get('active') is True;auto=a.get('auto') is True
+    active=auto=True
     key=str(a.get('key','')).strip() or fp.config()['secret']
     if active and not re.fullmatch('[A-Za-z0-9_-]{12,250}',key):raise Problem('Enter a valid gateway key')
-    if auto and (not active or not status or status==create):raise Problem('Enable checkout and enter the separate payment status URL')
     with db(True) as c:
      actor=self.session(c,admin=True)
      c.execute('INSERT OR REPLACE INTO fp_config VALUES(1,?,?,?,?,?)',(key,create,status,active,auto))
@@ -948,14 +971,14 @@ class Handler(BaseHTTPRequestHandler):
     return {'ok':True}
 
   if p=='premium-requests' and m=='GET':
-   with db() as c:return {'offers':settings(c)['premium_offers'],'requests':[dict(r) for r in c.execute('SELECT p.*,u.username FROM premium_requests p JOIN users u ON u.id=p.uid ORDER BY p.id DESC LIMIT 200')]}
+   with db() as c:return {'offers':with_benefits(settings(c)),'requests':[dict(r) for r in c.execute('SELECT p.*,u.username FROM premium_requests p JOIN users u ON u.id=p.uid ORDER BY p.id DESC LIMIT 200')]}
   if p=='premium-offers' and m=='POST':
    with db(True) as c:
     self.session(c,admin=True);offers=settings(c)['premium_offers'];brand=str(a.get('brand',''))
     if brand not in PREMIUM_BRANDS:raise Problem('Invalid brand')
-    name=str(a.get('name','')).strip();description=str(a.get('description','')).strip();price=cents(a.get('price',0))
+    name=str(a.get('name',offers[brand]['name'])).strip();description=str(a.get('description',offers[brand]['description'])).strip() or BENEFITS[brand];price=cents(a['price']) if str(a.get('price','0')) not in ('0','0.0','0.00') else 0
     if not 1<=len(name)<=100 or len(description)>500 or not (price==0 or 500<=price<=10000000):raise Problem('Use a name, description up to 500 characters and price ₹5–₹100,000 (zero disables)')
-    if price and (a.get('authorized') is not True or not description):raise Problem('Confirm authorized fulfillment and specify plan duration and terms')
+    if price and not description:raise Problem('Missing plan information')
     banner_title=str(a.get('banner_title',offers[brand].get('banner_title',''))).strip();banner_text=str(a.get('banner_text',offers[brand].get('banner_text',''))).strip()
     banner_visible=a.get('banner_visible',offers[brand].get('banner_visible',True))
     if len(banner_title)>45 or len(banner_text)>100 or type(banner_visible) is not bool:raise Problem('Banner title max 45 characters; subtitle max 100')
@@ -1049,7 +1072,7 @@ class Handler(BaseHTTPRequestHandler):
     query=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
     queue=query.get('queue',[''])[0];after=max(0,int(query.get('after',[0])[0]));cutoff=now()-600
     orders_sql="SELECT o.*,u.email FROM orders o JOIN users u ON u.id=o.uid"
-    deposits_sql="SELECT (SELECT utr FROM fammatches WHERE dep=d.id) AS matched,d.id,d.uid,d.amount,d.utr,d.payer_phone,d.status,d.created,d.reviewed_at,d.review_note,(d.proof IS NOT NULL) AS has_proof,u.email FROM deposits d JOIN users u ON u.id=d.uid"
+    deposits_sql="SELECT EXISTS(SELECT 1 FROM fp_payments WHERE dep=d.id) AS automatic,(SELECT utr FROM fammatches WHERE dep=d.id) AS matched,d.id,d.uid,d.amount,d.utr,d.payer_phone,d.status,d.created,d.reviewed_at,d.review_note,(d.proof IS NOT NULL) AS has_proof,u.email FROM deposits d JOIN users u ON u.id=d.uid"
     if queue=='orders':
      orders=c.execute(orders_sql+" WHERE o.id>? AND (o.status IN ('Needs review','Manual pending') OR (o.status='Submitting' AND o.created<=?)) ORDER BY o.id LIMIT 51",(after,cutoff)).fetchall()
     else:orders=c.execute(orders_sql+" ORDER BY o.id DESC LIMIT 500").fetchall()
@@ -1057,7 +1080,7 @@ class Handler(BaseHTTPRequestHandler):
      deposits=c.execute(deposits_sql+" WHERE d.id>? AND d.status='Pending' ORDER BY d.id LIMIT 51",(after,)).fetchall()
     else:deposits=c.execute(deposits_sql+" ORDER BY d.id DESC LIMIT 500").fetchall()
     more=(queue=='orders' and len(orders)>50) or (queue=='payments' and len(deposits)>50)
-    conf=settings(c);two=second(c);conf.update(panel2_url=two['provider_url'],panel2_fx=two['fx'],panel2_key='');conf['secret_status']={k:bool(conf[k]) for k in ('provider_key','telegram_token','telegram_admin_token','google_client_secret')};conf['provider_key']='' ;conf['key_configured']=bool(settings(c)['provider_key']);conf['telegram_configured']=bool(conf['telegram_admin_token'] and conf['telegram_chat_id']);conf['telegram_token']='';conf['telegram_admin_token']='';conf['google_configured']=google_config(conf);conf['google_client_secret']='';return {'fam':('Fampai polling configured' if fp.enabled() else 'Manual approval'),'config':conf,'services':catalog(c,True),'users':[dict(r) for r in c.execute('SELECT id,name,username,email,phone,role,balance,created,telegram_id,telegram_username FROM users ORDER BY id DESC')],'workload':admin_workload(c,cutoff),'queue_more':more,'orders':[dict(r) for r in (orders[:50] if queue=='orders' else orders)],'deposits':[dict(r) for r in (deposits[:50] if queue=='payments' else deposits)]}
+    conf=settings(c);two=second(c);conf.update(panel2_url=two['provider_url'],panel2_fx=two['fx'],panel2_key='');conf['secret_status']={k:bool(conf[k]) for k in ('provider_key','telegram_token','telegram_admin_token','google_client_secret')};conf['provider_key']='' ;conf['key_configured']=bool(settings(c)['provider_key']);conf['telegram_configured']=bool(conf['telegram_admin_token'] and conf['telegram_chat_id']);conf['telegram_token']='';conf['telegram_admin_token']='';conf['google_configured']=google_config(conf);conf['google_client_secret']='';return {'fam':('Fampai' if fp.enabled() else 'Gateway offline'),'config':conf,'services':catalog(c,True),'users':[dict(r) for r in c.execute('SELECT id,name,username,email,phone,role,balance,created,telegram_id,telegram_username FROM users ORDER BY id DESC')],'workload':admin_workload(c,cutoff),'queue_more':more,'orders':[dict(r) for r in (orders[:50] if queue=='orders' else orders)],'deposits':[dict(r) for r in (deposits[:50] if queue=='payments' else deposits)]}
   if m=='GET' and p.startswith('proof/'):
    with db() as c:
     d=c.execute('SELECT proof FROM deposits WHERE id=?',(int(p.split('/')[1]),)).fetchone()
@@ -1274,13 +1297,15 @@ def reconcile():
   try:
    if not fp.enabled():time.sleep(5);continue
    with db() as c:
-    jobs=c.execute("SELECT f.remote,d.id,d.amount FROM fp_sessions f JOIN famqr q ON q.code=f.code JOIN deposits d ON d.id=q.dep WHERE d.status='Pending' AND f.created>? ORDER BY f.created DESC",(now()-1200,)).fetchall()
+    c.execute("UPDATE deposits SET status='Expired' WHERE id IN (SELECT dep FROM fp_payments) AND status='Pending' AND created<?",(now()-1200,))
+    jobs=c.execute("SELECT f.*,d.id,d.amount FROM fp_payments f JOIN deposits d ON d.id=f.dep WHERE d.status='Pending' ORDER BY d.created").fetchall()
    for job in jobs:
     try:
-     utr=fp.verify(job['remote'],job['amount'])
+     if job['key_hash']!=tokenhash(fp.config()['secret']):continue
+     utr=fp.verify(job['remote'],job['amount'],job['status_path'])
      if utr:
       with db(True) as c:
-       if not fp.enabled():continue
+       if not fp.enabled() or job['key_hash']!=tokenhash(fp.config()['secret']):continue
        actor=c.execute("SELECT min(id) FROM users WHERE role='admin'").fetchone()[0]
        deposit_decision(c,job['id'],'Approved',actor,'Fampai','Verified payment',utr)
     except Exception:continue
