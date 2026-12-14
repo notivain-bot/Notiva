@@ -42,6 +42,10 @@ main #msg{position:sticky;top:8px;z-index:95}
 <label>API key<input name="key" type="password" autocomplete="new-password"></label>
 <label class="switch42"><input type="checkbox" name="active">Use Fampai for new wallet deposits</label>
 <p class="hint">Only gateway-confirmed payments add funds. Checkout requires a compatible payment status link from Fampai.</p><button>Save gateway</button><output id="fpResult"></output>
+<p class="hint">Callback · https://notiva.online/api/fampai/callback</p>
+<button type="button" id="fpTest">Test saved API · ₹1</button>
+<p class="hint">Creates an unpaid test order with your saved key. No money is transferred. This checks the response format only.</p>
+<output id="fpReport" style="overflow-wrap:anywhere"></output>
 </form>
 <h3>Database protection</h3><div class="protect"><strong id="volume"></strong><p id="lastBackup"></p><button id="snapshot">Back up now</button><p>Snapshots share the database volume. Keep a separate copy before changing hosting or volumes.</p></div>
 </section>
@@ -55,6 +59,7 @@ const $=id=>document.getElementById(id),esc=s=>String(s??'').replace(/[&<>"']/g,
  $('lastBackup').textContent=r.last?'Latest snapshot · '+new Date(r.last*1000).toLocaleString('en-IN'):'No local snapshot yet'
 }
 $('fpForm').onsubmit=e=>{e.preventDefault();const f=e.target.elements;action(async()=>{ $('fpResult').textContent='';await fpView({op:'save',create:f.create.value,key:f.key.value});$('fpResult').textContent='Settings saved';},e.submitter)}
+$('fpTest').onclick=e=>action(async()=>{$('fpReport').textContent='Checking…';try{const r=await api('admin/safety',{op:'diagnose'});$('fpReport').textContent=r.result}catch(err){$('fpReport').textContent=err.message}},e.target)
 $('snapshot').onclick=e=>action(async()=>{const r=await api('admin/safety',{op:'backup'});$('lastBackup').textContent='Verified snapshot · '+new Date(r.last*1000).toLocaleString('en-IN')},e.target)
 $('openGateway').onclick=()=>tab('safety')
 $('gatewayShortcut').onclick=()=>tab('safety')
