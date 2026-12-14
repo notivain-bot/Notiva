@@ -4,7 +4,7 @@ WORKDIR /app
 COPY requirements.txt /app/
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY server.py storage.py fp.py /app/
+COPY server.py storage.py direct_pay.py /app/
 COPY public /app/public
 
 RUN mkdir -p /app/data && chown -R 10001:10001 /app

@@ -100,9 +100,7 @@ def init():
   c.execute('CREATE INDEX IF NOT EXISTS orders_owner_id ON orders(uid,id)')
   c.execute('CREATE TABLE IF NOT EXISTS order_drafts(uid INTEGER REFERENCES users(id) ON DELETE CASCADE, id TEXT, service TEXT, name TEXT, link TEXT, qty INTEGER, created INTEGER, PRIMARY KEY(uid,id))')
   c.execute('CREATE TABLE IF NOT EXISTS saved_services(uid INTEGER REFERENCES users(id) ON DELETE CASCADE, service TEXT, PRIMARY KEY(uid,service))')
-  c.execute("CREATE TABLE IF NOT EXISTS fp_payments(dep INTEGER PRIMARY KEY,remote TEXT UNIQUE,status_path TEXT,key_hash TEXT)")
-  c.execute("CREATE TABLE IF NOT EXISTS fp_config(id INTEGER PRIMARY KEY,secret TEXT,create_url TEXT,status_url TEXT,active INTEGER,auto INTEGER)")
-  c.execute("CREATE TABLE IF NOT EXISTS fp_sessions(code TEXT PRIMARY KEY,remote TEXT UNIQUE,created INTEGER)")
+  c.execute("CREATE TABLE IF NOT EXISTS direct_upi(dep INTEGER PRIMARY KEY,code TEXT UNIQUE,vpa TEXT,claimed INTEGER DEFAULT 0)")
   c.execute("CREATE TABLE IF NOT EXISTS order_times(oid INTEGER PRIMARY KEY,service TEXT,duration INTEGER)")
   c.execute("CREATE INDEX IF NOT EXISTS order_times_service ON order_times(service)")
   c.execute("CREATE TABLE IF NOT EXISTS panel2(url TEXT,key TEXT,fx TEXT)")
@@ -354,11 +352,11 @@ def deposit_decision(c,ident,decision,actor,source,note='',bank_reference=''):
  dep=c.execute('SELECT * FROM deposits WHERE id=?',(ident,)).fetchone()
  if not dep or dep['status']!='Pending' or decision not in ('Approved','Rejected'):raise Problem('Deposit already handled or invalid',409)
  if not isinstance(note,str) or len(note.strip())>240:raise Problem('Use a review note of up to 240 characters')
- automatic=c.execute('SELECT 1 FROM fp_payments WHERE dep=?',(ident,)).fetchone()
- if automatic and source!='PayZapi':raise Problem('Gateway confirmation required',409)
- if decision=='Approved' and (dep['payer_phone'] or automatic):
+ direct=c.execute('SELECT 1 FROM direct_upi WHERE dep=?',(ident,)).fetchone()
+ if direct and source not in ('Gmail','web-deposit'):raise Problem('Use payment review',409)
+ if decision=='Approved' and (dep['payer_phone'] or direct):
   ref=str(bank_reference).strip()
-  if not re.fullmatch(r'[0-9]{12}',ref):raise Problem('Approve in web admin with the actual 12-digit bank reference')
+  if not re.fullmatch(r'[0-9]{12}',ref) and not (source=='Gmail' and ref.startswith('TX-') and c.execute('SELECT 1 FROM fammatches WHERE dep=? AND tx=?',(ident,ref[3:])).fetchone()):raise Problem('Check the actual bank reference first')
   if c.execute('SELECT 1 FROM deposits WHERE utr=? AND id<>?',(ref,ident)).fetchone():raise Problem('Bank reference already used',409)
   c.execute('UPDATE deposits SET utr=? WHERE id=?',(ref,ident))
  c.execute('UPDATE deposits SET status=?,review_note=?,reviewed_at=? WHERE id=?',(decision,note.strip(),now(),dep['id']))
@@ -583,12 +581,6 @@ class Handler(BaseHTTPRequestHandler):
  def run(self,method):
   path=urllib.parse.urlsplit(self.path).path
   try:
-   if path=='/api/payzapi/callback':
-    if method!='POST':raise Problem('POST required',405)
-    size=int(self.headers.get('Content-Length','0'))
-    if not 0<size<=32768:raise Problem('Invalid callback size',400)
-    raw=self.rfile.read(size)
-    self.reply(callback(raw,self.headers));return
    if method=='GET' and path=='/auth/google/callback':raise Problem('Google sign-in has been removed',410)
    if method=='GET' and path in ('/','/index.html','/admin','/admin.html'):
     f=ROOT/'public'/('admin.html' if 'admin' in path else 'index.html');raw=f.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(raw)));self.send_header('Cache-Control','no-cache');self.send_header('X-Frame-Options','DENY');self.send_header('X-Content-Type-Options','nosniff');self.end_headers();self.wfile.write(raw);return
@@ -729,7 +721,7 @@ class Handler(BaseHTTPRequestHandler):
     c.execute('BEGIN');conf=settings(c,('phone','email','notices','banner','brand','subtitle','upi_id','google_client_id','google_client_secret','google_redirect_uri','contact_alerts','payment_presets','payment_note','support_telegram','support_instagram','custom_categories'));u=self.session(c,False);rev=c.execute('SELECT rev FROM catalog_revision WHERE id=1').fetchone()[0]
     conf['notices']=[n for n in conf['notices'] if not n.get('expires_at') or n['expires_at']>now()]
     requested=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('rev',[''])[0]
-    result={'config':{**{k:conf[k] for k in ('phone','email','notices','banner','brand','subtitle')},'phonepe_ready':False,'fp_enabled':fp.active(),'upi_ready':fp.active(),'payment_presets':conf['payment_presets'],'payment_note':conf['payment_note'],'support_telegram':conf['support_telegram'],'support_instagram':conf['support_instagram'],'custom_categories':conf['custom_categories'],'google_ready':False,'contact_alerts':bool(conf['contact_alerts'])},'catalog_revision':rev,'user':self.publicuser(u),'read':[],'server_time':now(),'payment_events':[]}
+    result={'config':{**{k:conf[k] for k in ('phone','email','notices','banner','brand','subtitle')},'phonepe_ready':False,'direct_enabled':direct_pay.active(),'upi_ready':direct_pay.active(),'payment_presets':conf['payment_presets'],'payment_note':conf['payment_note'],'support_telegram':conf['support_telegram'],'support_instagram':conf['support_instagram'],'custom_categories':conf['custom_categories'],'google_ready':False,'contact_alerts':bool(conf['contact_alerts'])},'catalog_revision':rev,'user':self.publicuser(u),'read':[],'server_time':now(),'payment_events':[]}
     result['updates']=account_updates(c,u['id']) if u else []
     if u:
      ids=[n['id'] for n in conf['notices']]+['account:'+n['id'] for n in result['updates']]
@@ -810,7 +802,6 @@ class Handler(BaseHTTPRequestHandler):
      if pending and pending['question']!=question:raise Problem('A question for this order is already awaiting a reply',409)
      if not pending:c.execute('INSERT INTO order_help(oid,question,created) VALUES(?,?,?)',(oid,question,now()))
     return {'messages':[dict(r) for r in c.execute('SELECT question,created,reply,answered FROM order_help WHERE oid=? ORDER BY id DESC LIMIT 50',(oid,))]}
-   if m=='POST' and p in ('payment-qr','deposit') and False:raise Problem('Use PhonePe checkout for this top-up')
    if m=='POST' and p in ('payment-qr','deposit','order'):
     match=re.search(r'notiva_session=([a-f0-9]{64})',self.headers.get('Cookie',''))
     if self.headers.get('X-Notiva-Mini')=='1' or (match and c.execute('SELECT 1 FROM mini_sessions WHERE hash=?',(tokenhash(match[1]),)).fetchone()):raise Problem('Purchases and deposits are unavailable inside the Mini App',403)
@@ -849,40 +840,20 @@ class Handler(BaseHTTPRequestHandler):
     c.executemany('INSERT OR IGNORE INTO notice_reads VALUES(?,?)',[(uid,i) for i in ids if isinstance(i,str) and i in valid]);return {'ok':True}
    if m=='POST' and p=='payment-check':
     ident=int(a['id'])
-    job=c.execute('SELECT p.*,d.amount,d.status,d.created FROM fp_payments p JOIN deposits d ON d.id=p.dep WHERE d.uid=? AND d.id=?',(uid,ident)).fetchone()
-    if not job:raise Problem('Payment not found',404)
-    if job['status']!='Pending':return dict(status=job['status'])
-    c.commit()
-    if job['created']>=now()-1200 and job['status_path'] and fp.enabled() and job['key_hash']==tokenhash(fp.config()['secret']):
-     with LOCK:
-      k='check:'+str(ident)
-      retry=not LIMITS.get(k) or LIMITS[k][0]<now()-10
-      if retry:LIMITS[k]=[now()]
-     if retry:
-      try:utr=fp.verify(job['remote'],job['amount'],job['status_path'])
-      except Exception:utr=None
-      if utr:
-       with db(True) as tx:
-        if tx.execute('SELECT status FROM deposits WHERE id=?',(ident,)).fetchone()[0]=='Pending' and job['key_hash']==tokenhash(fp.config()['secret']):
-         actor=tx.execute("SELECT min(id) FROM users WHERE role='admin'").fetchone()[0]
-         deposit_decision(tx,ident,'Approved',actor,'PayZapi','Verified payment',utr)
-    return dict(status=c.execute('SELECT status FROM deposits WHERE id=?',(ident,)).fetchone()[0])
+    row=c.execute('SELECT d.status FROM deposits d JOIN direct_upi u ON u.dep=d.id WHERE d.uid=? AND d.id=?',(uid,ident)).fetchone()
+    if not row:raise Problem('Payment not found',404)
+    c.execute('UPDATE direct_upi SET claimed=1 WHERE dep=?',(ident,))
+    return dict(status=row['status'])
    if m=='POST' and p=='payment-qr':
-    amount=cents(a['amount']);conf=settings(c)
+    amount=cents(a['amount'])
     if not 500<=amount<=10000000:raise Problem('Enter ₹5 to ₹100,000')
-    if not fp.active():raise Problem('Gateway not configured',503)
+    if not direct_pay.active():raise Problem('UPI is not enabled',503)
     if c.execute("SELECT count(*) FROM deposits WHERE uid=? AND created>?",(uid,now()-600)).fetchone()[0]>=12:raise Problem('Too many checkouts. Please wait.',429)
-    before=fp.config()
-    c.commit()
-    try:
-     remote,uri,path=fp.create(amount)
-     img=qrcode.make(uri);buf=io.BytesIO();img.save(buf,format='PNG')
-    except fp.NoDirect:raise Problem('PayZapi did not supply a direct UPI QR. No payment required.',502)
-    except Exception:raise Problem('PayZapi checkout unavailable. Ask support to run Test saved API.',502)
-    c.execute('BEGIN IMMEDIATE')
-    if before!=fp.config() or c.execute('SELECT 1 FROM fp_sessions WHERE remote=?',(remote,)).fetchone() or c.execute('SELECT 1 FROM fp_payments WHERE remote=?',(remote,)).fetchone():raise Problem('Checkout changed or duplicate reference',409)
     did=c.execute("INSERT INTO deposits(uid,amount,status,created) VALUES(?,?,'Pending',?)",(uid,amount,now())).lastrowid
-    c.execute('INSERT INTO fp_payments VALUES(?,?,?,?)',(did,remote,path,tokenhash(before['secret'])))
+    code='NV'+secrets.token_hex(10).upper()
+    uri=direct_pay.link(amount,code)
+    c.execute('INSERT INTO direct_upi(dep,code,vpa) VALUES(?,?,?)',(did,code,direct_pay.vpa()))
+    img=qrcode.make(uri);buf=io.BytesIO();img.save(buf,format='PNG')
     return dict(id=did,qr='data:image/png;base64,'+base64.b64encode(buf.getvalue()).decode(),uri=uri,amount=amount)
    if m=='POST' and p=='credentials':
     if u['role']!='user' or u['is_guest']:raise Problem('Create an account first',403)
@@ -960,45 +931,9 @@ class Handler(BaseHTTPRequestHandler):
    return {'status':status}
  def admin(self,m,p,a):
   if p=='safety' and m=='POST':
-   if a.get('op')=='recheck':
-    remote=str(a.get('remote','')).strip()
-    key=tokenhash(fp.config()['secret'])
-    with db() as c:
-     actor=self.session(c,admin=True)['id']
-     row=c.execute('SELECT * FROM fp_payments WHERE remote=? AND status_path=?',(remote,fp.CHECK)).fetchone()
-     if not row:raise Problem('No matching PayZapi order in this database. Use the gateway order ID.')
-    try:event=fp.check(remote)
-    except Exception:raise Problem('PayZapi status lookup failed. Check the merchant account and key.')
-    with db(True) as c:
-     dep=c.execute('SELECT * FROM deposits WHERE id=?',(row['dep'],)).fetchone()
-     if not dep or dep['status'] not in ('Pending','Expired'):return dict(result=dep['status'] if dep else 'No deposit')
-     if key!=row['key_hash'] or key!=tokenhash(fp.config()['secret']):raise Problem('Key changed. Reconcile this payment with the gateway before crediting.')
-     utr=fp.receipt(event,remote,dep['amount'])
-     if not utr:
-      if event.get('status') in ('pending','expired'):return dict(result='PayZapi reports '+event['status']+'. No credit.')
-      return dict(result='Could not verify order ID, paid status, INR amount or 12-digit UTR. No credit.')
-     if dep['status']=='Expired':c.execute("UPDATE deposits SET status='Pending' WHERE id=?",(dep['id'],))
-     deposit_decision(c,dep['id'],'Approved',actor,'PayZapi','Admin recheck',utr)
-     return dict(result='Verified and credited to original wallet.')
-   if a.get('op')=='diagnose':
-    if not fp.active():raise Problem('Save the API key first')
-    return {'result':fp.diagnose()}
-   if a.get('op')=='backup':
-    if storage.latest(DB)<now()-60:storage.backup(DB)
-   if a.get('op')=='save':
-    try:
-     create=fp.endpoint(a.get('create',''));status=fp.CHECK
-    except (ValueError,TypeError,AttributeError):raise Problem('Use https://payzapi.in/api/v1')
-    active=a.get('active',True) is True;auto=True
-    key=str(a.get('key','')).strip() or fp.config()['secret']
-    if (active or key) and not re.fullmatch('[!-~]{12,512}',key):raise Problem('Enter a valid gateway key')
-    with db(True) as c:
-     actor=self.session(c,admin=True)
-     c.execute('INSERT OR REPLACE INTO fp_config VALUES(1,?,?,?,?,?)',(key,create,status,active,auto))
-     c.execute('INSERT INTO admin_audit(actor,action,detail,created) VALUES(?,?,?,?)',(actor['id'],'Gateway settings','Auto requested' if auto else 'Manual',now()))
-   v=fp.config();base=''
+   if a.get('op')=='backup' and storage.latest(DB)<now()-60:storage.backup(DB)
    mount=os.getenv('RAILWAY_VOLUME_MOUNT_PATH')
-   return dict(saved=bool(v['secret']),create=base+v['create_url'],status=base+v['status_url'] if v['status_url'] else '',active=fp.active(),auto=fp.enabled(),last=storage.latest(DB),mounted=bool(mount and pathlib.Path(DB).resolve().is_relative_to(pathlib.Path(mount).resolve())))
+   return dict(active=direct_pay.active(),vpa=direct_pay.vpa(),health=direct_pay.health,last=storage.latest(DB),mounted=bool(mount and pathlib.Path(DB).resolve().is_relative_to(pathlib.Path(mount).resolve())))
 
   if p=='support-inbox' and m=='GET':
    with db() as c:
@@ -1122,7 +1057,7 @@ class Handler(BaseHTTPRequestHandler):
     query=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
     queue=query.get('queue',[''])[0];after=max(0,int(query.get('after',[0])[0]));cutoff=now()-600
     orders_sql="SELECT o.*,u.email FROM orders o JOIN users u ON u.id=o.uid"
-    deposits_sql="SELECT EXISTS(SELECT 1 FROM fp_payments WHERE dep=d.id) AS automatic,(SELECT utr FROM fammatches WHERE dep=d.id) AS matched,d.id,d.uid,d.amount,d.utr,d.payer_phone,d.status,d.created,d.reviewed_at,d.review_note,(d.proof IS NOT NULL) AS has_proof,u.email FROM deposits d JOIN users u ON u.id=d.uid"
+    deposits_sql="SELECT (SELECT code FROM direct_upi WHERE dep=d.id) AS upi_code,(SELECT claimed FROM direct_upi WHERE dep=d.id) AS claimed,(SELECT utr FROM fammatches WHERE dep=d.id) AS matched,d.id,d.uid,d.amount,d.utr,d.payer_phone,d.status,d.created,d.reviewed_at,d.review_note,(d.proof IS NOT NULL) AS has_proof,u.email FROM deposits d JOIN users u ON u.id=d.uid"
     if queue=='orders':
      orders=c.execute(orders_sql+" WHERE o.id>? AND (o.status IN ('Needs review','Manual pending') OR (o.status='Submitting' AND o.created<=?)) ORDER BY o.id LIMIT 51",(after,cutoff)).fetchall()
     else:orders=c.execute(orders_sql+" ORDER BY o.id DESC LIMIT 500").fetchall()
@@ -1130,7 +1065,7 @@ class Handler(BaseHTTPRequestHandler):
      deposits=c.execute(deposits_sql+" WHERE d.id>? AND d.status='Pending' ORDER BY d.id LIMIT 51",(after,)).fetchall()
     else:deposits=c.execute(deposits_sql+" ORDER BY d.id DESC LIMIT 500").fetchall()
     more=(queue=='orders' and len(orders)>50) or (queue=='payments' and len(deposits)>50)
-    conf=settings(c);two=second(c);conf.update(panel2_url=two['provider_url'],panel2_fx=two['fx'],panel2_key='');conf['secret_status']={k:bool(conf[k]) for k in ('provider_key','telegram_token','telegram_admin_token','google_client_secret')};conf['provider_key']='' ;conf['key_configured']=bool(settings(c)['provider_key']);conf['telegram_configured']=bool(conf['telegram_admin_token'] and conf['telegram_chat_id']);conf['telegram_token']='';conf['telegram_admin_token']='';conf['google_configured']=google_config(conf);conf['google_client_secret']='';return {'fam':('PayZapi' if fp.enabled() else 'Gateway offline'),'config':conf,'services':catalog(c,True),'users':[dict(r) for r in c.execute('SELECT id,name,username,email,phone,role,balance,created,telegram_id,telegram_username FROM users ORDER BY id DESC')],'workload':admin_workload(c,cutoff),'queue_more':more,'orders':[dict(r) for r in (orders[:50] if queue=='orders' else orders)],'deposits':[dict(r) for r in (deposits[:50] if queue=='payments' else deposits)]}
+    conf=settings(c);two=second(c);conf.update(panel2_url=two['provider_url'],panel2_fx=two['fx'],panel2_key='');conf['secret_status']={k:bool(conf[k]) for k in ('provider_key','telegram_token','telegram_admin_token','google_client_secret')};conf['provider_key']='' ;conf['key_configured']=bool(settings(c)['provider_key']);conf['telegram_configured']=bool(conf['telegram_admin_token'] and conf['telegram_chat_id']);conf['telegram_token']='';conf['telegram_admin_token']='';conf['google_configured']=google_config(conf);conf['google_client_secret']='';return {'fam':('Direct UPI'),'config':conf,'services':catalog(c,True),'users':[dict(r) for r in c.execute('SELECT id,name,username,email,phone,role,balance,created,telegram_id,telegram_username FROM users ORDER BY id DESC')],'workload':admin_workload(c,cutoff),'queue_more':more,'orders':[dict(r) for r in (orders[:50] if queue=='orders' else orders)],'deposits':[dict(r) for r in (deposits[:50] if queue=='payments' else deposits)]}
   if m=='GET' and p.startswith('proof/'):
    with db() as c:
     d=c.execute('SELECT proof FROM deposits WHERE id=?',(int(p.split('/')[1]),)).fetchone()
@@ -1336,49 +1271,11 @@ class Handler(BaseHTTPRequestHandler):
    else:raise Problem('Not found',404)
    actor=self.session(c,admin=True);c.execute('INSERT INTO admin_audit(actor,action,detail,created) VALUES(?,?,?,?)',(actor['id'],p,str(a.get('id',''))[:100],now()))
    return {'ok':True}
-import fp
-def readfp():
- with db() as c:
-  r=c.execute('SELECT * FROM fp_config WHERE id=1').fetchone()
-  return dict(r) if r else None
-fp.reader=readfp
-def callback(raw,headers):
- key_hash=tokenhash(fp.config()['secret'])
- try:event=fp.signed_event(raw,headers)
- except (ValueError,TypeError):raise Problem('Invalid callback signature or body',401)
- remote=event.get('order_id')
- if not isinstance(remote,str) or not remote:raise Problem('Missing order ID')
- with db(True) as c:
-  row=c.execute("SELECT d.*,p.key_hash FROM fp_payments p JOIN deposits d ON p.dep=d.id WHERE p.remote=?",(remote,)).fetchone()
-  if not row or row['key_hash']!=key_hash or key_hash!=tokenhash(fp.config()['secret']):raise Problem('Unknown payment',404)
-  utr=fp.receipt({'status':'completed',**event},remote,row['amount'])
-  if not utr:raise Problem('Unconfirmed payment',422)
-  if row['status']=='Approved' and row['utr']==utr:return {'ok':True}
-  if row['created']<now()-1200:raise Problem('Expired payment',409)
-  actor=c.execute("SELECT min(id) FROM users WHERE role='admin'").fetchone()[0]
-  deposit_decision(c,row['id'],'Approved',actor,'PayZapi','Verified callback',utr)
- return {'ok':True}
-def reconcile():
- while True:
-  try:
-   if not fp.enabled():time.sleep(5);continue
-   with db() as c:
-    c.execute("UPDATE deposits SET status='Expired' WHERE id IN (SELECT dep FROM fp_payments) AND status='Pending' AND created<?",(now()-1200,))
-    jobs=c.execute("SELECT f.*,d.id,d.amount FROM fp_payments f JOIN deposits d ON d.id=f.dep WHERE d.status='Pending' AND f.status_path<>'' ORDER BY d.created").fetchall()
-   for job in jobs:
-    try:
-     if job['key_hash']!=tokenhash(fp.config()['secret']):continue
-     utr=fp.verify(job['remote'],job['amount'],job['status_path'])
-     if utr:
-      with db(True) as c:
-       if not fp.enabled() or job['key_hash']!=tokenhash(fp.config()['secret']):continue
-       actor=c.execute("SELECT min(id) FROM users WHERE role='admin'").fetchone()[0]
-       deposit_decision(c,job['id'],'Approved',actor,'PayZapi','Verified payment',utr)
-    except Exception:continue
-  except Exception:pass
-  time.sleep(20)
+import direct_pay
 if __name__=='__main__':
  init()
- threading.Thread(target=reconcile,daemon=True).start()
+ import sys
+ direct_pay.start(sys.modules[__name__])
+
  threading.Thread(target=storage.periodic,args=(DB,),daemon=True).start()
  threading.Thread(target=telegram_worker,daemon=True).start();threading.Thread(target=tg_poll,args=('admin',),daemon=True).start();port=int(os.environ.get('PORT','8080'));print(f'NOTIVA listening on {port}',flush=True);ThreadingHTTPServer((os.environ.get('HOST','0.0.0.0'),port),Handler).serve_forever()
