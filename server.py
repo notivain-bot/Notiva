@@ -583,6 +583,12 @@ class Handler(BaseHTTPRequestHandler):
  def run(self,method):
   path=urllib.parse.urlsplit(self.path).path
   try:
+   if path=='/api/fampai/callback':
+    if method!='POST':raise Problem('POST required',405)
+    size=int(self.headers.get('Content-Length','0'))
+    if not 0<size<=32768:raise Problem('Invalid callback size',400)
+    raw=self.rfile.read(size)
+    self.reply(callback(raw,self.headers));return
    if method=='GET' and path=='/auth/google/callback':raise Problem('Google sign-in has been removed',410)
    if method=='GET' and path in ('/','/index.html','/admin','/admin.html'):
     f=ROOT/'public'/('admin.html' if 'admin' in path else 'index.html');raw=f.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(raw)));self.send_header('Cache-Control','no-cache');self.send_header('X-Frame-Options','DENY');self.send_header('X-Content-Type-Options','nosniff');self.end_headers();self.wfile.write(raw);return
@@ -841,11 +847,31 @@ class Handler(BaseHTTPRequestHandler):
     valid.update('account:'+n['id'] for n in account_updates(c,uid))
     if not isinstance(ids,list) or len(ids)>160:raise Problem('Invalid notices')
     c.executemany('INSERT OR IGNORE INTO notice_reads VALUES(?,?)',[(uid,i) for i in ids if isinstance(i,str) and i in valid]);return {'ok':True}
+   if m=='POST' and p=='payment-check':
+    ident=int(a['id'])
+    job=c.execute('SELECT p.*,d.amount,d.status,d.created FROM fp_payments p JOIN deposits d ON d.id=p.dep WHERE d.uid=? AND d.id=?',(uid,ident)).fetchone()
+    if not job:raise Problem('Payment not found',404)
+    if job['status']!='Pending':return dict(status=job['status'])
+    c.commit()
+    if job['created']>=now()-1200 and job['status_path'] and fp.enabled() and job['key_hash']==tokenhash(fp.config()['secret']):
+     with LOCK:
+      k='check:'+str(ident)
+      retry=not LIMITS.get(k) or LIMITS[k][0]<now()-10
+      if retry:LIMITS[k]=[now()]
+     if retry:
+      try:utr=fp.verify(job['remote'],job['amount'],job['status_path'])
+      except Exception:utr=None
+      if utr:
+       with db(True) as tx:
+        if tx.execute('SELECT status FROM deposits WHERE id=?',(ident,)).fetchone()[0]=='Pending' and job['key_hash']==tokenhash(fp.config()['secret']):
+         actor=tx.execute("SELECT min(id) FROM users WHERE role='admin'").fetchone()[0]
+         deposit_decision(tx,ident,'Approved',actor,'Fampai','Verified payment',utr)
+    return dict(status=c.execute('SELECT status FROM deposits WHERE id=?',(ident,)).fetchone()[0])
    if m=='POST' and p=='payment-qr':
     amount=cents(a['amount']);conf=settings(c)
     if not 500<=amount<=10000000:raise Problem('Enter ₹5 to ₹100,000')
     if not fp.active():raise Problem('Gateway not configured',503)
-    if c.execute("SELECT count(*) FROM deposits WHERE uid=? AND created>?",(uid,now()-600)).fetchone()[0]>=5:raise Problem('Too many checkouts. Please wait.',429)
+    if c.execute("SELECT count(*) FROM deposits WHERE uid=? AND created>?",(uid,now()-600)).fetchone()[0]>=12:raise Problem('Too many checkouts. Please wait.',429)
     before=fp.config()
     c.commit()
     try:
@@ -933,6 +959,9 @@ class Handler(BaseHTTPRequestHandler):
    return {'status':status}
  def admin(self,m,p,a):
   if p=='safety' and m=='POST':
+   if a.get('op')=='diagnose':
+    if not fp.active():raise Problem('Save the API key first')
+    return {'result':fp.diagnose()}
    if a.get('op')=='backup':
     if storage.latest(DB)<now()-60:storage.backup(DB)
    if a.get('op')=='save':
@@ -1292,13 +1321,29 @@ def readfp():
   r=c.execute('SELECT * FROM fp_config WHERE id=1').fetchone()
   return dict(r) if r else None
 fp.reader=readfp
+def callback(raw,headers):
+ key_hash=tokenhash(fp.config()['secret'])
+ try:event=fp.signed_event(raw,headers)
+ except (ValueError,TypeError):raise Problem('Invalid callback signature or body',401)
+ remote=event.get('order_id')
+ if not isinstance(remote,str) or not remote:raise Problem('Missing order ID')
+ with db(True) as c:
+  row=c.execute("SELECT d.*,p.key_hash FROM fp_payments p JOIN deposits d ON p.dep=d.id WHERE p.remote=?",(remote,)).fetchone()
+  if not row or row['key_hash']!=key_hash or key_hash!=tokenhash(fp.config()['secret']):raise Problem('Unknown payment',404)
+  utr=fp.receipt(event,remote,row['amount'])
+  if not utr:raise Problem('Unconfirmed payment',422)
+  if row['status']=='Approved' and row['utr']==utr:return {'ok':True}
+  if row['created']<now()-1200:raise Problem('Expired payment',409)
+  actor=c.execute("SELECT min(id) FROM users WHERE role='admin'").fetchone()[0]
+  deposit_decision(c,row['id'],'Approved',actor,'Fampai','Verified callback',utr)
+ return {'ok':True}
 def reconcile():
  while True:
   try:
    if not fp.enabled():time.sleep(5);continue
    with db() as c:
     c.execute("UPDATE deposits SET status='Expired' WHERE id IN (SELECT dep FROM fp_payments) AND status='Pending' AND created<?",(now()-1200,))
-    jobs=c.execute("SELECT f.*,d.id,d.amount FROM fp_payments f JOIN deposits d ON d.id=f.dep WHERE d.status='Pending' ORDER BY d.created").fetchall()
+    jobs=c.execute("SELECT f.*,d.id,d.amount FROM fp_payments f JOIN deposits d ON d.id=f.dep WHERE d.status='Pending' AND f.status_path<>'' ORDER BY d.created").fetchall()
    for job in jobs:
     try:
      if job['key_hash']!=tokenhash(fp.config()['secret']):continue
