@@ -109,6 +109,7 @@ def init():
   c.execute("CREATE TABLE IF NOT EXISTS famqr(code TEXT PRIMARY KEY,uid INTEGER,amount INTEGER,payee TEXT,started INTEGER,dep INTEGER UNIQUE)")
   c.execute("CREATE TABLE IF NOT EXISTS fammatches(dep INTEGER PRIMARY KEY,utr TEXT UNIQUE,tx TEXT UNIQUE,mid TEXT UNIQUE)")
   cols={r['name'] for r in c.execute('PRAGMA table_info(deposits)')}
+  c.execute("CREATE TABLE IF NOT EXISTS upi_quotes(code TEXT PRIMARY KEY,uid INTEGER,amount INTEGER,vpa TEXT,created INTEGER,dep INTEGER UNIQUE)")
   if 'payer_phone' not in cols:c.execute('ALTER TABLE deposits ADD COLUMN payer_phone TEXT')
   if 'proof' not in cols:c.execute('ALTER TABLE deposits ADD COLUMN proof TEXT')
   if 'review_note' not in cols:c.execute("ALTER TABLE deposits ADD COLUMN review_note TEXT NOT NULL DEFAULT ''")
@@ -352,13 +353,7 @@ def deposit_decision(c,ident,decision,actor,source,note='',bank_reference=''):
  dep=c.execute('SELECT * FROM deposits WHERE id=?',(ident,)).fetchone()
  if not dep or dep['status']!='Pending' or decision not in ('Approved','Rejected'):raise Problem('Deposit already handled or invalid',409)
  if not isinstance(note,str) or len(note.strip())>240:raise Problem('Use a review note of up to 240 characters')
- direct=c.execute('SELECT 1 FROM direct_upi WHERE dep=?',(ident,)).fetchone()
- if direct and source not in ('Gmail','web-deposit'):raise Problem('Use payment review',409)
- if decision=='Approved' and (dep['payer_phone'] or direct):
-  ref=str(bank_reference).strip()
-  if not re.fullmatch(r'[0-9]{12}',ref) and not (source=='Gmail' and ref.startswith('TX-') and c.execute('SELECT 1 FROM fammatches WHERE dep=? AND tx=?',(ident,ref[3:])).fetchone()):raise Problem('Check the actual bank reference first')
-  if c.execute('SELECT 1 FROM deposits WHERE utr=? AND id<>?',(ref,ident)).fetchone():raise Problem('Bank reference already used',409)
-  c.execute('UPDATE deposits SET utr=? WHERE id=?',(ref,ident))
+ if source!='web-deposit' and not source.startswith('telegram-deposit:'):raise Problem('Admin approval required',403)
  c.execute('UPDATE deposits SET status=?,review_note=?,reviewed_at=? WHERE id=?',(decision,note.strip(),now(),dep['id']))
  if decision=='Approved':credit(c,dep['uid'],dep['amount'],f'Deposit #{dep["id"]}')
  c.execute('INSERT INTO admin_audit(actor,action,detail,created) VALUES(?,?,?,?)',(actor,source, str(ident)+' '+decision,now()))
@@ -502,14 +497,14 @@ def tg_admin_view(conf,cid,view):
   current=settings(c)
   if not current['telegram_controls'] or current['telegram_chat_id']!=cid or current['telegram_admin_token']!=conf['telegram_token']:raise Problem('Admin access revoked',403)
   v=tg_stats(c);rows=[];msg=tg_summary(v)
-  if view in ('payments','pending'):rows=[dict(r) for r in c.execute("SELECT id,uid,amount,utr FROM deposits WHERE status='Pending' ORDER BY id DESC LIMIT 10")];msg='💳 Pending payments: '+str(v['pending'])+' · showing up to 10. Verify bank credit before approval.'
+  if view in ('payments','pending'):rows=[dict(r) for r in c.execute("SELECT id,uid,amount,payer_phone FROM deposits WHERE status='Pending' ORDER BY id DESC LIMIT 10")];msg='💳 Pending payments: '+str(v['pending'])+' · showing up to 10. Verify bank credit before approval.'
   elif view=='orders':rows=[dict(r) for r in c.execute('SELECT id,uid,total,status FROM orders ORDER BY id DESC LIMIT 10')];msg='🛒 Recent orders · showing up to 10'
   elif view=='queue':msg='🔔 Delivery queue: '+str(c.execute('SELECT COUNT(*) FROM telegram_outbox WHERE sent IS NULL AND attempts<12').fetchone()[0])+' pending, '+str(c.execute('SELECT COUNT(*) FROM telegram_outbox WHERE sent IS NULL AND attempts>=12').fetchone()[0])+' failed. Retry from web admin.'
   elif view=='services':msg='📦 Services: '+str(c.execute('SELECT COUNT(*) FROM services').fetchone()[0])+' total, '+str(c.execute('SELECT COUNT(*) FROM services WHERE active=1 AND available=1').fetchone()[0])+' enabled and available.'
   elif view=='help':msg='Private admin commands: /admin /stats /visitors /users /pending /orders /services /queue /help. Use the buttons below. Credentials and detailed settings remain in web admin.'
  tg_api(conf,'sendMessage',chat_id=cid,text=msg,reply_markup=tg_admin_menu(conf))
  for r in rows:
-  if view in ('payments','pending'):tg_api(conf,'sendMessage',chat_id=cid,text=f'Deposit #{r["id"]} · User #{r["uid"]} · ₹{r["amount"]/100:.2f}\nUTR: {r["utr"] or "See admin proof"}',reply_markup=tg_keyboard(r['id']))
+  if view in ('payments','pending'):tg_api(conf,'sendMessage',chat_id=cid,text=f'Deposit #{r["id"]} · User #{r["uid"]} · ₹{r["amount"]/100:.2f}\nPaid from: {r["payer_phone"] or "Legacy request"}',reply_markup=tg_keyboard(r['id']))
   else:tg_api(conf,'sendMessage',chat_id=cid,text=f'Order #{r["id"]} · User #{r["uid"]} · ₹{r["total"]/100:.2f} · {r["status"]}')
 
 def tg_poll(role):
@@ -721,7 +716,7 @@ class Handler(BaseHTTPRequestHandler):
     c.execute('BEGIN');conf=settings(c,('phone','email','notices','banner','brand','subtitle','upi_id','google_client_id','google_client_secret','google_redirect_uri','contact_alerts','payment_presets','payment_note','support_telegram','support_instagram','custom_categories'));u=self.session(c,False);rev=c.execute('SELECT rev FROM catalog_revision WHERE id=1').fetchone()[0]
     conf['notices']=[n for n in conf['notices'] if not n.get('expires_at') or n['expires_at']>now()]
     requested=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('rev',[''])[0]
-    result={'config':{**{k:conf[k] for k in ('phone','email','notices','banner','brand','subtitle')},'phonepe_ready':False,'direct_enabled':direct_pay.active(),'upi_ready':direct_pay.active(),'payment_presets':conf['payment_presets'],'payment_note':conf['payment_note'],'support_telegram':conf['support_telegram'],'support_instagram':conf['support_instagram'],'custom_categories':conf['custom_categories'],'google_ready':False,'contact_alerts':bool(conf['contact_alerts'])},'catalog_revision':rev,'user':self.publicuser(u),'read':[],'server_time':now(),'payment_events':[]}
+    result={'config':{**{k:conf[k] for k in ('phone','email','notices','banner','brand','subtitle')},'phonepe_ready':False,'direct_enabled':direct_pay.active(c),'upi_ready':direct_pay.active(c),'payment_presets':conf['payment_presets'],'payment_note':conf['payment_note'],'support_telegram':conf['support_telegram'],'support_instagram':conf['support_instagram'],'custom_categories':conf['custom_categories'],'google_ready':False,'contact_alerts':bool(conf['contact_alerts'])},'catalog_revision':rev,'user':self.publicuser(u),'read':[],'server_time':now(),'payment_events':[]}
     result['updates']=account_updates(c,u['id']) if u else []
     if u:
      ids=[n['id'] for n in conf['notices']]+['account:'+n['id'] for n in result['updates']]
@@ -729,7 +724,7 @@ class Handler(BaseHTTPRequestHandler):
       marks=','.join('?' for _ in ids)
       result['read']=[r[0] for r in c.execute(f'SELECT notice_id FROM notice_reads WHERE uid=? AND notice_id IN ({marks})',(u['id'],*ids))]
     if requested!=str(rev):result['services']=catalog(c)
-    if u:result['payment_events']=[dict(r) for r in c.execute("SELECT id,amount,status,created FROM deposits WHERE uid=? AND (status='Pending' OR (status='Approved' AND celebrated=0)) ORDER BY id DESC LIMIT 30",(u['id'],))]
+    if u:result['payment_events']=[dict(r) for r in c.execute("SELECT id,amount,status,created,substr(payer_phone,-4) AS last4 FROM deposits WHERE uid=? AND (status='Pending' OR (status='Approved' AND celebrated=0)) ORDER BY id DESC LIMIT 30",(u['id'],))]
     return result
   if m=='POST' and p=='logout':
    with db(True) as c:
@@ -838,23 +833,33 @@ class Handler(BaseHTTPRequestHandler):
     valid.update('account:'+n['id'] for n in account_updates(c,uid))
     if not isinstance(ids,list) or len(ids)>160:raise Problem('Invalid notices')
     c.executemany('INSERT OR IGNORE INTO notice_reads VALUES(?,?)',[(uid,i) for i in ids if isinstance(i,str) and i in valid]);return {'ok':True}
-   if m=='POST' and p=='payment-check':
-    ident=int(a['id'])
-    row=c.execute('SELECT d.status FROM deposits d JOIN direct_upi u ON u.dep=d.id WHERE d.uid=? AND d.id=?',(uid,ident)).fetchone()
-    if not row:raise Problem('Payment not found',404)
-    c.execute('UPDATE direct_upi SET claimed=1 WHERE dep=?',(ident,))
-    return dict(status=row['status'])
+   if m=='POST' and p=='payment-submit':
+    phone=str(a.get('phone','')).strip()
+    if not re.fullmatch('[6-9][0-9]{9}',phone):raise Problem('Enter the 10-digit number used to pay')
+    code=str(a.get('code',''))
+    q=c.execute('SELECT * FROM upi_quotes WHERE uid=? AND code=?',(uid,code)).fetchone()
+    if not q:raise Problem('QR not found. Contact support if paid.')
+    if q['dep']:
+     return dict(c.execute('SELECT id,amount,created,status,substr(payer_phone,-4) AS last4 FROM deposits WHERE id=?',(q['dep'],)).fetchone())
+    if q['created']<now()-86400:raise Problem('QR expired. Contact support if paid.')
+    amount=q['amount'];created=now()
+    if c.execute("SELECT 1 FROM deposits WHERE uid=? AND amount=? AND payer_phone=? AND status='Pending' AND created>?",(uid,amount,phone,created-600)).fetchone():raise Problem('Already submitted. Wait for admin review.')
+    did=c.execute("INSERT INTO deposits(uid,amount,status,created,payer_phone) VALUES(?,?,'Pending',?,?)",(uid,amount,created,phone)).lastrowid
+    c.execute("UPDATE upi_quotes SET dep=? WHERE code=?",(did,code))
+    c.execute("INSERT INTO direct_upi(dep,code,vpa,claimed) VALUES(?,?,?,1)",(did,code,q['vpa']))
+    enqueue(c,f'Notiva payment #{did} · User #{uid} · ₹{amount/100:.2f} · Paid from {phone} · Verify receipt in your bank before approving.',did)
+    return dict(id=did,amount=amount,created=created,last4=phone[-4:],status='Pending')
    if m=='POST' and p=='payment-qr':
     amount=cents(a['amount'])
     if not 500<=amount<=10000000:raise Problem('Enter ₹5 to ₹100,000')
-    if not direct_pay.active():raise Problem('UPI is not enabled',503)
-    if c.execute("SELECT count(*) FROM deposits WHERE uid=? AND created>?",(uid,now()-600)).fetchone()[0]>=12:raise Problem('Too many checkouts. Please wait.',429)
-    did=c.execute("INSERT INTO deposits(uid,amount,status,created) VALUES(?,?,'Pending',?)",(uid,amount,now())).lastrowid
+    if not direct_pay.active(c):raise Problem('UPI is not enabled',503)
+    c.execute('DELETE FROM upi_quotes WHERE created<?',(now()-86400,))
+    if c.execute("SELECT count(*) FROM upi_quotes WHERE uid=? AND created>?",(uid,now()-600)).fetchone()[0]>=30:raise Problem('Too many checkouts. Please wait.',429)
     code='NV'+secrets.token_hex(10).upper()
-    uri=direct_pay.link(amount,code)
-    c.execute('INSERT INTO direct_upi(dep,code,vpa) VALUES(?,?,?)',(did,code,direct_pay.vpa()))
+    uri=direct_pay.link(c,amount,code)
+    c.execute('INSERT INTO upi_quotes(code,uid,amount,vpa,created) VALUES(?,?,?,?,?)',(code,uid,amount,direct_pay.vpa(c),now()))
     img=qrcode.make(uri);buf=io.BytesIO();img.save(buf,format='PNG')
-    return dict(id=did,qr='data:image/png;base64,'+base64.b64encode(buf.getvalue()).decode(),uri=uri,amount=amount)
+    return dict(code=code,qr='data:image/png;base64,'+base64.b64encode(buf.getvalue()).decode(),uri=uri,amount=amount)
    if m=='POST' and p=='credentials':
     if u['role']!='user' or u['is_guest']:raise Problem('Create an account first',403)
     pw=str(a.get('password',''));old=str(a.get('current_password',''))
@@ -933,7 +938,13 @@ class Handler(BaseHTTPRequestHandler):
   if p=='safety' and m=='POST':
    if a.get('op')=='backup' and storage.latest(DB)<now()-60:storage.backup(DB)
    mount=os.getenv('RAILWAY_VOLUME_MOUNT_PATH')
-   return dict(active=direct_pay.active(),vpa=direct_pay.vpa(),health=direct_pay.health,last=storage.latest(DB),mounted=bool(mount and pathlib.Path(DB).resolve().is_relative_to(pathlib.Path(mount).resolve())))
+   with db(True) as c:
+    actor=self.session(c,admin=True)
+    if a.get('op')=='save-upi':
+     val=str(a.get('vpa','')).strip()
+     if not direct_pay.valid(val):raise Problem('Enter a valid UPI ID')
+     put(c,'manual_vpa',val)
+    return dict(active=direct_pay.active(c),vpa=direct_pay.vpa(c),health='Manual approval via admin panel or Telegram', last=storage.latest(DB),mounted=bool(mount and pathlib.Path(DB).resolve().is_relative_to(pathlib.Path(mount).resolve())))
 
   if p=='support-inbox' and m=='GET':
    with db() as c:
@@ -1274,8 +1285,7 @@ class Handler(BaseHTTPRequestHandler):
 import direct_pay
 if __name__=='__main__':
  init()
- import sys
- direct_pay.start(sys.modules[__name__])
+
 
  threading.Thread(target=storage.periodic,args=(DB,),daemon=True).start()
  threading.Thread(target=telegram_worker,daemon=True).start();threading.Thread(target=tg_poll,args=('admin',),daemon=True).start();port=int(os.environ.get('PORT','8080'));print(f'NOTIVA listening on {port}',flush=True);ThreadingHTTPServer((os.environ.get('HOST','0.0.0.0'),port),Handler).serve_forever()
