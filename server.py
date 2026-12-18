@@ -15,7 +15,7 @@ def password(p,s=None):
 def check_password(p,h): return hmac.compare_digest(password(p,h.split(':')[0]),h)
 @contextmanager
 def db(write=False):
- c=sqlite3.connect(DB,timeout=20); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON')
+ c=sqlite3.connect(pathlib.Path(DB).resolve().as_uri()+'?mode=rw',uri=True,timeout=20); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON')
  try:
   if write:c.execute('BEGIN IMMEDIATE')
   yield c
@@ -72,11 +72,77 @@ def settings(c,keys=None):
  keys=tuple(keys);return {**{k:DEFAULT[k] for k in keys},**{r['key']:json.loads(r['value']) for r in c.execute('SELECT * FROM settings WHERE key IN ('+','.join('?' for _ in keys)+')',keys)}}
 def put(c,k,v):c.execute('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(k,json.dumps(v)))
 import storage
+def video_link59(raw):
+ url=str(raw).strip()
+ p=urllib.parse.urlsplit(url)
+ if len(url)>2048 or re.search(r'[\s\\\x00-\x1f]',url) or p.scheme!='https' or not p.hostname or p.username is not None or p.port not in (None,443):raise Problem('Use a public HTTPS link')
+ if p.hostname in ('youtu.be','youtube.com','www.youtube.com','m.youtube.com','music.youtube.com','www.youtube-nocookie.com'):
+  parts=p.path.strip('/').split('/')
+  ident=parts[0] if p.hostname=='youtu.be' else urllib.parse.parse_qs(p.query).get('v',[''])[0] if p.path=='/watch' else parts[1] if len(parts)==2 and parts[0] in ('embed','shorts','live') else ''
+  if re.fullmatch(r'[a-zA-Z0-9_-]{11}',ident):return dict(kind='youtube',src=ident)
+ elif p.path.lower().endswith('.mp4'):return dict(kind='video',src=url)
+ raise Problem('Choose a YouTube video or a direct .mp4 link')
+
+def publish59(h):
+ with db() as c:h.session(c,admin=True)
+ raw=None
+ if h.headers.get('Content-Type')=='video/mp4':
+  size=int(h.headers.get('Content-Length','0'))
+  if h.headers.get('X-Notiva-Request')!='1' or not 16<=size<=25*1024*1024:raise Problem('Select an MP4 up to 25 MB')
+  raw=h.rfile.read(size)
+  if len(raw)!=size or raw[4:8]!=b'ftyp' or b'moov' not in raw or b'mdat' not in raw:raise Problem('Invalid MP4 file')
+  video=dict(kind='video',src='/support-video.mp4?v='+secrets.token_hex(8))
+ else:
+  a=h.body()
+  if a.get('remove') is True:video=None
+  else:
+   video=video_link59(a.get('url',''))
+   if a.get('preview') is True:return dict(video=video)
+ with db(True) as c:
+  u=h.session(c,admin=True)
+  c.execute('DELETE FROM video59')
+  if raw:c.execute('INSERT INTO video59 VALUES(1,?)',(raw,))
+  put(c,'support_video',video)
+  c.execute('INSERT INTO admin_audit(actor,action,detail,created) VALUES(?,?,?,?)',(u['id'],'support video',video['kind'] if video else 'removed',now()))
+ return dict(video=video)
+
+def stream59(h):
+ with db() as c:
+  c.execute('BEGIN')
+  row=c.execute('SELECT length(content) FROM video59 WHERE id=1').fetchone()
+  if not row or h.path!=settings(c,['support_video'])['support_video']['src']:raise Problem('Video unavailable',404)
+  size=row[0];start=0;end=size-1;header=h.headers.get('Range')
+  if header:
+   match=re.fullmatch(r'bytes=(\d*)-(\d*)',header)
+   if not match or not any(match.groups()):start=size
+   elif not match[1]:start=max(0,size-int(match[2]))
+   else:
+    start=int(match[1])
+    if match[2]:end=min(end,int(match[2]))
+   if start>end:
+    h.send_response(416);h.send_header('Content-Range','bytes */'+str(size));h.end_headers();return
+  h.send_response(206 if header else 200)
+  if header:h.send_header('Content-Range',f'bytes {start}-{end}/{size}')
+  h.send_header('Content-Type','video/mp4');h.send_header('Accept-Ranges','bytes')
+  h.send_header('X-Content-Type-Options','nosniff');h.send_header('Cache-Control','no-store')
+  h.send_header('Content-Length',str(end-start+1));h.end_headers()
+  try:
+   while start<=end:
+    n=min(262144,end-start+1)
+    h.wfile.write(c.execute('SELECT substr(content,?,?) FROM video59 WHERE id=1',(start+1,n)).fetchone()[0])
+    start+=n
+  except (BrokenPipeError,ConnectionResetError):pass
+
+DEFAULT['support_video']=None
 def init():
  storage.prepare(DB)
  pathlib.Path(DB).parent.mkdir(parents=True,exist_ok=True)
+ if not pathlib.Path(DB).exists():
+  if any(os.getenv(k) for k in ('RAILWAY_PROJECT_ID','RAILWAY_SERVICE_ID','RAILWAY_VOLUME_MOUNT_PATH','NOTIVA_DATABASE_ID')) or os.getenv('NOTIVA_REQUIRE_EXISTING')=='1':raise RuntimeError('Existing database required')
+  pathlib.Path(DB).touch(mode=0o600,exist_ok=False)
  with db() as c:
   c.execute('PRAGMA journal_mode=WAL');c.executescript('''CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,name TEXT,email TEXT UNIQUE,password TEXT,role TEXT DEFAULT 'user',balance INTEGER DEFAULT 0 CHECK(balance>=0),created INTEGER);CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY,uid INTEGER REFERENCES users(id),expires INTEGER);CREATE TABLE IF NOT EXISTS services(id TEXT PRIMARY KEY,name TEXT,category TEXT,platform TEXT,rate TEXT,min INTEGER,max INTEGER,type TEXT,active INTEGER DEFAULT 1,override TEXT,alias TEXT,available INTEGER DEFAULT 1);CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY,uid INTEGER REFERENCES users(id),service TEXT,name TEXT,link TEXT,qty INTEGER,total INTEGER,status TEXT,remote TEXT,created INTEGER,request_id TEXT, UNIQUE(uid,request_id));CREATE TABLE IF NOT EXISTS deposits(id INTEGER PRIMARY KEY,uid INTEGER REFERENCES users(id),amount INTEGER,utr TEXT UNIQUE,status TEXT,created INTEGER);CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY,uid INTEGER REFERENCES users(id),amount INTEGER,reason TEXT,created INTEGER);''')
+  c.execute('CREATE TABLE IF NOT EXISTS video59(id INTEGER PRIMARY KEY,content BLOB NOT NULL)')
   if 'phone' not in {r['name'] for r in c.execute('PRAGMA table_info(users)')}:c.execute("ALTER TABLE users ADD COLUMN phone TEXT DEFAULT ''")
   c.execute("CREATE TABLE IF NOT EXISTS notice_reads(uid INTEGER REFERENCES users(id), notice_id TEXT, PRIMARY KEY(uid,notice_id))")
   if 'username' not in {r['name'] for r in c.execute('PRAGMA table_info(users)')}:c.execute('ALTER TABLE users ADD COLUMN username TEXT COLLATE NOCASE')
@@ -163,6 +229,8 @@ def init():
    if not email or len(pw)<12:raise RuntimeError('Set NOTIVA_ADMIN_EMAIL and NOTIVA_ADMIN_PASSWORD (12+ characters) before first start.')
    c.execute("INSERT INTO users(name,email,password,role,created) VALUES(?,?,?,'admin',?)",('Administrator',email,password(pw),now()))
   setup54(c);install55(c)
+  c.execute('CREATE TABLE IF NOT EXISTS identity60(id INTEGER PRIMARY KEY, token TEXT UNIQUE NOT NULL)')
+  c.execute('INSERT OR IGNORE INTO identity60 VALUES(1,?)',(secrets.token_hex(12),))
 def mark_credential_setup(c,t):
  c.execute('DELETE FROM credential_setup WHERE expires<=?',(now(),))
  c.execute('INSERT OR REPLACE INTO credential_setup VALUES(?,?)',(tokenhash(t),now()+600))
@@ -616,6 +684,10 @@ class Handler(BaseHTTPRequestHandler):
    if method=='GET' and path=='/auth/google/callback':raise Problem('Google sign-in has been removed',410)
    if method=='GET' and path in ('/','/index.html','/admin','/admin.html'):
     f=ROOT/'public'/('admin.html' if 'admin' in path else 'index.html');raw=f.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(raw)));self.send_header('Cache-Control','no-cache');self.send_header('X-Frame-Options','DENY');self.send_header('X-Content-Type-Options','nosniff');self.end_headers();self.wfile.write(raw);return
+   if method=='GET' and path=='/support-video.mp4':return stream59(self)
+   if method=='POST' and path=='/api/admin/support-video':return self.reply(publish59(self))
+   if method=='GET' and path=='/api/support-video':
+    with db() as c:return self.reply({'video':settings(c,['support_video'])['support_video']})
    if not path.startswith('/api/'):raise Problem('Not found',404)
    a=(json.loads(self.rfile.read(int(self.headers['Content-Length']))) if path=='/api/reseller' and method=='POST' and 0<int(self.headers.get('Content-Length',0))<16384 else self.body() if method=='POST' else {}); result=self.route(method,path[5:],a)
    if result is not None:self.reply(result)
@@ -625,6 +697,8 @@ class Handler(BaseHTTPRequestHandler):
  def do_GET(self):self.run('GET')
  def do_POST(self):self.run('POST')
  def route(self,m,p,a):
+  if p=='admin/rewards' and m in ('GET','POST'):return admin_rewards58(self,m,a)
+  if p=='rewards' and m=='GET':return rewards57(self)
   if p=='plus55' and m=='POST':return plus55(self,a)
   if p=='reseller' and m=='POST':return reseller55(self,a)
   if p=='desk54' and m=='POST' and a.get('op')=='Refill':
@@ -763,11 +837,15 @@ class Handler(BaseHTTPRequestHandler):
     elif not u or not u['password'] or not check_password(pw,u['password']):raise Problem('Incorrect username, email or password',401)
     if u['role']=='user' and member(c,u['id']).get('blocked'):raise Problem('Account suspended',403)
     if p=='login' and u['role']=='user':login_alert(c,u,'Password sign-in')
-    age=30*86400 if a.get('remember') is True and u['role']=='user' else 604800
+    age=90*86400 if a.get('remember') is True and u['role']=='user' else 604800
     t=secrets.token_hex(32);login55(c,self,u,a,t);c.execute('DELETE FROM sessions WHERE expires<=?',(now(),));c.execute('INSERT INTO sessions VALUES(?,?,?)',(tokenhash(t),u['id'],now()+age));user=self.publicuser(u)
    self.reply({'user':user},cookie=self.cookie(t,age));return
   if m=='GET' and p=='premium-offers':
-   with db() as c:return {'offers':with_benefits(settings(c))}
+   with db() as c:
+    opt=options(c)
+    seconds=opt.get('end',0)-now()
+    deal={'percent':opt['flash'],'seconds':seconds} if opt.get('flash',0)>0 and seconds>0 else None
+    return {'offers':with_benefits(settings(c)),'flashDeal':deal}
   if m=='GET' and p=='ig-prices':
    with db() as c:return {'details':settings(c)['ig_case_details'],'prices':settings(c)['ig_case_prices']}
   if m=='GET' and p=='public':
@@ -1000,7 +1078,9 @@ class Handler(BaseHTTPRequestHandler):
   if p=='status':return {'status':visible(sync_order(conf,order))}
  def admin(self,m,p,a):
   if p=='safety' and m=='POST':
-   if a.get('op')=='backup' and storage.latest(DB)<now()-60:storage.backup(DB)
+   if a.get('op')=='backup':
+    with db() as c:self.session(c,admin=True)
+    storage.backup(DB)
    mount=os.getenv('RAILWAY_VOLUME_MOUNT_PATH')
    with db(True) as c:
     actor=self.session(c,admin=True)
@@ -1008,7 +1088,9 @@ class Handler(BaseHTTPRequestHandler):
      val=str(a.get('vpa','')).strip()
      if not direct_pay.valid(val):raise Problem('Enter a valid UPI ID')
      put(c,'manual_vpa',val)
-    return dict(active=direct_pay.active(c),vpa=direct_pay.vpa(c),health='Manual approval via admin panel or Telegram', last=storage.latest(DB),mounted=bool(mount and pathlib.Path(DB).resolve().is_relative_to(pathlib.Path(mount).resolve())))
+    identity=c.execute('SELECT token FROM identity60 WHERE id=1').fetchone()[0]
+    count,total=c.execute("SELECT count(*),coalesce(sum(balance),0) FROM users WHERE role='user'").fetchone()
+    return dict(database_id=identity,db_path=str(pathlib.Path(DB).resolve()),pinned=os.getenv('NOTIVA_DATABASE_ID','').strip()==identity,customers=count,wallet_total=total,orders=c.execute('SELECT count(*) FROM orders').fetchone()[0],active=direct_pay.active(c),vpa=direct_pay.vpa(c),health='Manual approval via admin panel or Telegram', last=storage.latest(DB),mounted=bool(mount and pathlib.Path(DB).resolve().is_relative_to(pathlib.Path(mount).resolve())))
 
   if p=='support-inbox' and m=='GET':
    with db() as c:
@@ -1526,12 +1608,64 @@ def person55(c,i):return dict(c.execute('SELECT * FROM person55 WHERE uid=?',(i,
 def note55(c,i,msg):
  c.execute('INSERT INTO notes55(uid,msg,created) VALUES(?,?,?)',(i,msg,now()))
  if c.execute('SELECT 1 FROM devices54 WHERE uid=?',(i,)).fetchone():c.execute('INSERT INTO alerts54(uid,body) VALUES(?,?)',(i,'New private message in Notiva'))
+def admin_rewards58(h,m,a):
+ with db(m=='POST') as c:
+  admin=h.session(c,admin=True)
+  o=options(c);shop=cfg55(c)
+  keys=('daily','vip','flash','end','first','bulk','minimum')
+  extra=('cash','loyal','threshold')
+  def values():return {k:(o if k in keys else shop).get(k,0) for k in keys+extra}
+  if m=='POST':
+   before=values()
+   if before!=a.get('previous'):raise Problem('Settings changed. Reload before saving.',409)
+   for k in keys+extra:
+    value=a.get(k)
+    limit={'daily':100000,'end':4102444800,'threshold':1000000000,'cash':50,'loyal':50,'minimum':1000000000}.get(k,90)
+    if type(value)!=int or not 0<=value<=limit:raise Problem('Invalid '+k)
+    (o if k in keys else shop)[k]=value
+   if o['flash'] and o['end']<=now() and (o['flash'],o['end'])!=(before['flash'],before['end']):raise Problem('Choose a future end time')
+   if o['bulk'] and not o['minimum']:raise Problem('Enter a minimum quantity')
+   c.execute('UPDATE options54 SET body=?',(json.dumps(o),))
+   c.execute('UPDATE shop55 SET opts=?',(json.dumps(shop),))
+   c.execute('INSERT INTO admin_audit(actor,action,detail,created) VALUES(?,?,?,?)',(admin['id'],'reward settings',json.dumps(values()),now()))
+  day=day54()
+  days={r[0]:r[1] for r in c.execute("SELECT (created+19800)/86400,count(*) FROM ledger WHERE created>=? AND reason='Daily check-in' GROUP BY 1",((day-6)*86400-19800,))}
+  paid=c.execute("SELECT coalesce(sum(amount),0) FROM ledger WHERE created>=? AND (reason IN ('Daily check-in','First deposit bonus','Loyalty points','Gift code') OR reason LIKE 'Cashback #%')",(day*86400-19800,)).fetchone()[0]
+  vip=c.execute('SELECT count(*) FROM members54 WHERE vip=1 AND blocked=0').fetchone()[0]
+  return dict(values=values(),claims=[days.get(d,0) for d in range(day-6,day+1)],day=day,paid=paid,vip=vip,now=now())
+
+def monthly_spend57(c,uid):
+ start=day54()-int(time.strftime('%d',time.gmtime(now()+19800)))+1
+ return c.execute("SELECT coalesce(sum(total),0) FROM orders WHERE uid=? AND status='Completed' AND created>=?",(uid,start*86400-19800)).fetchone()[0]
+
+def rewards57(h):
+ with db() as c:
+  u=h.session(c,required=False)
+  uid=u['id'] if u and not u['is_guest'] and u['role']=='user' else None
+  o=options(c);shop=cfg55(c);today=day54();stamp=now()
+  m=member(c,uid) if uid else {}
+  v=person55(c,uid) if uid else {}
+  goal=shop.get('threshold',0)
+  spend=monthly_spend57(c,uid) if uid and goal else 0
+  packs=[]
+  for sid,n,pct in shop.get('packs',[]):
+   row=c.execute('SELECT name FROM services WHERE id=? AND active AND available AND min<=? AND max>=?',(sid,n,n)).fetchone()
+   if row:packs.append([sid,row[0],n,pct])
+  first=o.get('first',0)
+  if uid and first and c.execute("SELECT 1 FROM deposits WHERE uid=? AND status='Approved' LIMIT 1",(uid,)).fetchone():first=0
+  history=rows55(c,"SELECT reason,amount,created FROM ledger WHERE uid=? AND (reason IN ('Daily check-in','Loyalty points','Gift code','First deposit bonus') OR reason LIKE 'Cashback #%') ORDER BY id DESC LIMIT 6",uid) if uid else []
+  days=[r[0] for r in c.execute("SELECT DISTINCT (created+19800)/86400 FROM ledger WHERE uid=? AND reason='Daily check-in' AND created>=?",(uid,(today-6)*86400-19800))] if uid else []
+  return dict(signed=bool(uid),today=today,days=days,reset=(today+1)*86400-19800-stamp,
+   daily=o.get('daily',0),claimed=m.get('day',0)>=today,points=v.get('points',0),history=history,
+   vip=bool(m.get('vip')),goal=goal,spend=spend,vipRate=o.get('vip',0),personal=m.get('discount',0),
+   flash=o.get('flash',0) if o.get('end',0)>stamp else 0,left=max(0,o.get('end',0)-stamp),
+   bulk=o.get('bulk',0),minimum=o.get('minimum',0),first=first,cash=shop.get('cash',0),
+   loyal=shop.get('loyal',0),packs=packs,reseller=v.get('discount',0) if v.get('reseller') else 0)
+
 def discount55(c,u,s,q,base,choices):
  opt=cfg55(c);v=person55(c,u['id'])
  if v.get('reseller'):choices['Reseller']=v['discount']
- if opt.get('threshold'):
-  start=day54()-int(time.strftime('%d',time.gmtime(now()+19800)))+1
-  if c.execute("SELECT coalesce(sum(total),0) FROM orders WHERE uid=? AND status='Completed' AND created>=?",(u['id'],start*86400-19800)).fetchone()[0]>=opt['threshold']:choices['Monthly VIP']=options(c).get('vip',0)
+ if opt.get('threshold') and monthly_spend57(c,u['id'])>=opt['threshold']:choices['Monthly VIP']=options(c).get('vip',0)
  for sid,n,p in opt.get('packs',[]):
   if sid==s['id'] and q==n:choices['Bundle']=p
  label=max(choices,key=choices.get);pct=choices[label];total=(base*(100-pct)+99)//100
