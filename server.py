@@ -162,6 +162,7 @@ def init():
   if not c.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():
    if not email or len(pw)<12:raise RuntimeError('Set NOTIVA_ADMIN_EMAIL and NOTIVA_ADMIN_PASSWORD (12+ characters) before first start.')
    c.execute("INSERT INTO users(name,email,password,role,created) VALUES(?,?,?,'admin',?)",('Administrator',email,password(pw),now()))
+  setup54(c);install55(c)
 def mark_credential_setup(c,t):
  c.execute('DELETE FROM credential_setup WHERE expires<=?',(now(),))
  c.execute('INSERT OR REPLACE INTO credential_setup VALUES(?,?)',(tokenhash(t),now()+600))
@@ -211,6 +212,36 @@ def provider(conf,action,**args):
   if resp.status!=200 or len(raw)>8_000_000:raise RuntimeError('Provider HTTP error')
   return json.loads(raw)
  finally:conn.close()
+def visible(status):
+ return {'Manual pending':'Processing','Needs review':'Processing','Submitting':'Processing','Submitted':'Processing','Completed':'Complete'}.get(status,status)
+
+def sync_order(conf,row):
+ result=provider(conf,'status',order=row['remote'])
+ raw=str(result.get('status','')).strip().lower() if isinstance(result,dict) else ''
+ state={'completed':'Completed','complete':'Completed','pending':'Processing','processing':'Processing','in progress':'Processing','inprogress':'Processing','cancelled':'Cancelled','canceled':'Cancelled','partial':'Partial','failed':'Failed','rejected':'Failed'}.get(raw)
+ if not state:raise Problem('Provider status unavailable',502)
+ with db(True) as c:
+  if c.execute("UPDATE orders SET status=? WHERE id=? AND remote=? AND status IN ('Submitted','Pending','Processing','In progress','In Progress','Inprogress')",(state,row['id'],row['remote'])).rowcount and state in ('Failed','Cancelled','Partial'):
+   enqueue(c,f"Order #{row['id']} · {state} · Verify delivery and resolve in admin")
+  if str(result.get('remains','')).isdigit() and len(str(result['remains']))<12:
+   c.execute('INSERT INTO sales54(oid,remaining) VALUES(?,?) ON CONFLICT(oid) DO UPDATE SET remaining=excluded.remaining',(row['id'],int(result['remains'])))
+  return c.execute('SELECT status FROM orders WHERE id=?',(row['id'],)).fetchone()[0]
+
+def order_worker():
+ cursor=0
+ while True:
+  try:
+   with db() as c:
+    conf=settings(c);other=second(c)
+    rows=c.execute("SELECT id,remote,coalesce((SELECT route FROM sales54 WHERE oid=orders.id),service) AS service FROM orders WHERE id>? AND remote IS NOT NULL AND status IN ('Submitted','Pending','Processing','In progress','In Progress','Inprogress') ORDER BY id LIMIT 30",(cursor,)).fetchall()
+   for row in rows:
+    try:sync_order(other if row["service"].startswith("p2::") else conf,row)
+    except Exception:print('Status unavailable for order',row['id'],flush=True)
+    time.sleep(1)
+   cursor=rows[-1]['id'] if len(rows)==30 else 0
+  except Exception:print('Order sync unavailable',flush=True)
+  time.sleep(2 if cursor else 45)
+
 def credit(c,uid,amount,reason):
  r=c.execute('UPDATE users SET balance=balance+? WHERE id=? AND balance+?>=0',(amount,uid,amount))
  if r.rowcount!=1:raise Problem('Insufficient wallet balance',409)
@@ -330,7 +361,7 @@ def admin_workload(c,cutoff):
  counts={}
  queries={
   'payments':("SELECT count(*),min(created),coalesce(sum(amount),0) FROM deposits WHERE status='Pending'",()),
-  'orders':("SELECT count(*),min(created),0 FROM orders WHERE status IN ('Needs review','Manual pending') OR (status='Submitting' AND created<=?)",(cutoff,)),
+  'orders':("SELECT count(*),min(created),0 FROM orders WHERE status IN ('Needs review','Manual pending','Failed','Cancelled','Partial') OR (status='Submitting' AND created<=?)",(cutoff,)),
   'support':("SELECT count(*),min(created),0 FROM order_help WHERE reply IS NULL",())}
  for key,(sql,args) in queries.items():
   count,oldest,amount=c.execute(sql,args).fetchone()
@@ -355,7 +386,10 @@ def deposit_decision(c,ident,decision,actor,source,note='',bank_reference=''):
  if not isinstance(note,str) or len(note.strip())>240:raise Problem('Use a review note of up to 240 characters')
  if source!='web-deposit' and not source.startswith('telegram-deposit:'):raise Problem('Admin approval required',403)
  c.execute('UPDATE deposits SET status=?,review_note=?,reviewed_at=? WHERE id=?',(decision,note.strip(),now(),dep['id']))
- if decision=='Approved':credit(c,dep['uid'],dep['amount'],f'Deposit #{dep["id"]}')
+ if decision=='Approved':
+  credit(c,dep['uid'],dep['amount'],f'Deposit #{dep["id"]}')
+  bonus=dep['amount']*options(c).get('first',0)//100
+  if bonus and c.execute("SELECT count(*) FROM deposits WHERE uid=? AND status='Approved'",(dep['uid'],)).fetchone()[0]==1:credit(c,dep['uid'],bonus,'First deposit bonus')
  c.execute('INSERT INTO admin_audit(actor,action,detail,created) VALUES(?,?,?,?)',(actor,source, str(ident)+' '+decision,now()))
  return dep
 
@@ -411,7 +445,7 @@ def tg_customer(conf,cid,text,sender=None):
   elif cmd=='app':message=None
   elif cmd=='fund':
    rows=c.execute('SELECT id,amount,status,review_note FROM deposits WHERE uid=? ORDER BY id DESC LIMIT 10',(u['id'],)).fetchall()
-   message=f'<b>💳 Payment history</b>\n━━━━━━━━━━━━━━━━━━\nAvailable balance: <b>{balance}</b>\nMinimum website deposit: ₹5\n\n'+('\n'.join(f'#{r["id"]} · ₹{r["amount"]/100:.2f} · {html.escape(r["status"])}'+(' — '+html.escape(r["review_note"]) if r["review_note"] else '') for r in rows) if rows else 'No payment requests yet.')+'\n\nCheckout is unavailable inside Telegram. Approved website deposits appear here automatically.'
+   message=f'<b>💳 Payment history</b>\n━━━━━━━━━━━━━━━━━━\nAvailable balance: <b>{balance}</b>\nMinimum website deposit: ₹5\n\n'+('\n'.join(f'#{r["id"]} · ₹{r["amount"]/100:.2f} · {html.escape(visible(r["status"]))}'+(' — '+html.escape(r["review_note"]) if r["review_note"] else '') for r in rows) if rows else 'No payment requests yet.')+'\n\nCheckout is unavailable inside Telegram. Approved website deposits appear here automatically.'
   elif cmd=='balance':message=f'<b>💳 Available balance</b>\n━━━━━━━━━━━━━━━━━━\n<b>{balance}</b>\n\nYour website and Mini App use this same balance.'
   elif cmd=='orders':
    rows=c.execute('SELECT id,total,status FROM orders WHERE uid=? ORDER BY id DESC LIMIT 10',(u['id'],)).fetchall()
@@ -561,6 +595,7 @@ class Handler(BaseHTTPRequestHandler):
   self.end_headers();self.wfile.write(raw)
  def session(self,c,required=True,admin=False):
   m=re.search(r'(?:^|;\s*)notiva_session=([a-f0-9]{64})(?:;|$)',self.headers.get('Cookie',''));u=c.execute('SELECT u.* FROM sessions s JOIN users u ON u.id=s.uid WHERE s.hash=? AND expires>?',(tokenhash(m[1]),now())).fetchone() if m else None
+  if u and member(c,u['id']).get('blocked') and u['role']=='user':raise Problem('Account suspended',403)
   if required and not u:raise Problem('Sign in first',401)
   if admin and (not u or u['role']!='admin'):raise Problem('Admin access required',403)
   return u
@@ -576,11 +611,13 @@ class Handler(BaseHTTPRequestHandler):
  def run(self,method):
   path=urllib.parse.urlsplit(self.path).path
   try:
+   if method=='GET' and path in ('/manifest.webmanifest','/sw.js','/192.png','/512.png','/desk.js','/admin54.js','/desk.css','/plus55.js'):
+    raw=(ROOT/'public'/path[1:]).read_bytes();self.send_response(200);self.send_header('Content-Type',{'js':'application/javascript','css':'text/css','png':'image/png','webmanifest':'application/manifest+json'}[path.split('.')[-1]]);self.send_header('Content-Length',str(len(raw)));self.send_header('Cache-Control','no-cache');self.end_headers();self.wfile.write(raw);return
    if method=='GET' and path=='/auth/google/callback':raise Problem('Google sign-in has been removed',410)
    if method=='GET' and path in ('/','/index.html','/admin','/admin.html'):
     f=ROOT/'public'/('admin.html' if 'admin' in path else 'index.html');raw=f.read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(raw)));self.send_header('Cache-Control','no-cache');self.send_header('X-Frame-Options','DENY');self.send_header('X-Content-Type-Options','nosniff');self.end_headers();self.wfile.write(raw);return
    if not path.startswith('/api/'):raise Problem('Not found',404)
-   a=self.body() if method=='POST' else {}; result=self.route(method,path[5:],a)
+   a=(json.loads(self.rfile.read(int(self.headers['Content-Length']))) if path=='/api/reseller' and method=='POST' and 0<int(self.headers.get('Content-Length',0))<16384 else self.body() if method=='POST' else {}); result=self.route(method,path[5:],a)
    if result is not None:self.reply(result)
   except Problem as e:self.reply({'error':str(e)},e.status)
   except (ValueError,KeyError,TypeError,decimal.InvalidOperation):self.reply({'error':'Invalid input'},400)
@@ -588,6 +625,27 @@ class Handler(BaseHTTPRequestHandler):
  def do_GET(self):self.run('GET')
  def do_POST(self):self.run('POST')
  def route(self,m,p,a):
+  if p=='plus55' and m=='POST':return plus55(self,a)
+  if p=='reseller' and m=='POST':return reseller55(self,a)
+  if p=='desk54' and m=='POST' and a.get('op')=='Refill':
+   result=desk54(self,m,p,a)
+   if result.get('send'):
+    try:
+     response=provider(result['conf'],'refill',order=result['remote'])
+     rid=str(response.get('refill',''))
+     accepted=rid.isdigit() and 0<int(rid)<10**24
+    except Exception:accepted=False
+    with db(True) as c:
+     if accepted:
+      c.execute("UPDATE jobs54 SET state=? WHERE oid=? AND kind='Refill'",('Provider request #'+rid,int(a['id'])))
+     else:
+      c.execute("UPDATE jobs54 SET state='Pending' WHERE oid=? AND kind='Refill'",(int(a['id']),))
+      enqueue(c,f"Verify provider before manual refill #{int(a['id'])}")
+   return {'ok':True}
+  if p in ('desk54','admin/desk54','track54'):return desk54(self,m,p,a)
+  if m=='POST' and p in ('order','payment-qr','premium-request','ig-case','ig-pay-balance'):
+   with db() as c:
+    if cfg55(c).get('stop') or options(c).get('maintenance'):raise Problem('Maintenance in progress. Please try later.',503)
   if p=='admin/settings' and m=='POST':
    a={k:v for k,v in a.items() if k not in ('telegram_token','telegram_app_url','telegram_mini_enabled','google_client_id','google_client_secret','google_redirect_uri','stars_enabled')}
   if p in ('phonepe-checkout','google-start','telegram-login','browser-sync','telegram-menu'):raise Problem('This feature has been removed',410)
@@ -703,9 +761,10 @@ class Handler(BaseHTTPRequestHandler):
       claim_username(c,uid,a['username']);u=c.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone()
      login_alert(c,u,'New registration')
     elif not u or not u['password'] or not check_password(pw,u['password']):raise Problem('Incorrect username, email or password',401)
+    if u['role']=='user' and member(c,u['id']).get('blocked'):raise Problem('Account suspended',403)
     if p=='login' and u['role']=='user':login_alert(c,u,'Password sign-in')
     age=30*86400 if a.get('remember') is True and u['role']=='user' else 604800
-    t=secrets.token_hex(32);c.execute('DELETE FROM sessions WHERE expires<=?',(now(),));c.execute('INSERT INTO sessions VALUES(?,?,?)',(tokenhash(t),u['id'],now()+age));user=self.publicuser(u)
+    t=secrets.token_hex(32);login55(c,self,u,a,t);c.execute('DELETE FROM sessions WHERE expires<=?',(now(),));c.execute('INSERT INTO sessions VALUES(?,?,?)',(tokenhash(t),u['id'],now()+age));user=self.publicuser(u)
    self.reply({'user':user},cookie=self.cookie(t,age));return
   if m=='GET' and p=='premium-offers':
    with db() as c:return {'offers':with_benefits(settings(c))}
@@ -717,6 +776,7 @@ class Handler(BaseHTTPRequestHandler):
     conf['notices']=[n for n in conf['notices'] if not n.get('expires_at') or n['expires_at']>now()]
     requested=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('rev',[''])[0]
     result={'config':{**{k:conf[k] for k in ('phone','email','notices','banner','brand','subtitle')},'phonepe_ready':False,'direct_enabled':direct_pay.active(c),'upi_ready':direct_pay.active(c),'payment_presets':conf['payment_presets'],'payment_note':conf['payment_note'],'support_telegram':conf['support_telegram'],'support_instagram':conf['support_instagram'],'custom_categories':conf['custom_categories'],'google_ready':False,'contact_alerts':bool(conf['contact_alerts'])},'catalog_revision':rev,'user':self.publicuser(u),'read':[],'server_time':now(),'payment_events':[]}
+    result['config']['maintenance']=cfg55(c).get('stop') or options(c).get('maintenance',False)
     result['updates']=account_updates(c,u['id']) if u else []
     if u:
      ids=[n['id'] for n in conf['notices']]+['account:'+n['id'] for n in result['updates']]
@@ -729,6 +789,7 @@ class Handler(BaseHTTPRequestHandler):
   if m=='POST' and p=='logout':
    with db(True) as c:
     match=re.search(r'notiva_session=([a-f0-9]{64})',self.headers.get('Cookie',''))
+    if match:c.execute('DELETE FROM devices54 WHERE uid IN (SELECT uid FROM sessions WHERE hash=?)',(tokenhash(match[1]),))
     if match:c.execute('DELETE FROM sessions WHERE hash=?',(tokenhash(match[1]),));c.execute('DELETE FROM mini_sessions WHERE hash=?',(tokenhash(match[1]),))
    self.reply({'ok':True},cookie=self.cookie('',0));return
   if p.startswith('admin/'):
@@ -824,7 +885,7 @@ class Handler(BaseHTTPRequestHandler):
      c.execute('INSERT OR IGNORE INTO saved_services VALUES(?,?)',(uid,service))
     else:c.execute('DELETE FROM saved_services WHERE uid=? AND service=?',(uid,service))
     return {'ok':True}
-   if m=='GET' and p=='account':return {'drafts':[dict(r) for r in c.execute('SELECT id,service,name,link,qty,created FROM order_drafts WHERE uid=? ORDER BY created DESC,id',(uid,))],'saved':[r[0] for r in c.execute('SELECT service FROM saved_services WHERE uid=?',(uid,))],'ledger':[dict(r) for r in c.execute('SELECT amount,reason,created FROM ledger WHERE uid=? ORDER BY id DESC LIMIT 100',(uid,))],'user':self.publicuser(u),'orders':[dict(r) for r in c.execute('SELECT o.*, (SELECT eta FROM services WHERE id=o.service) AS eta, (SELECT reply IS NOT NULL FROM order_help h WHERE h.oid=o.id ORDER BY h.id DESC LIMIT 1) AS support_answered FROM orders o WHERE uid=? ORDER BY id DESC LIMIT 200',(uid,))],'deposits':[dict(r) for r in c.execute('SELECT id,uid,amount,utr,payer_phone,status,created,reviewed_at,review_note FROM deposits WHERE uid=? ORDER BY id DESC LIMIT 200',(uid,))]}
+   if m=='GET' and p=='account':return {'drafts':[dict(r) for r in c.execute('SELECT id,service,name,link,qty,created FROM order_drafts WHERE uid=? ORDER BY created DESC,id',(uid,))],'saved':[r[0] for r in c.execute('SELECT service FROM saved_services WHERE uid=?',(uid,))],'ledger':[dict(r) for r in c.execute('SELECT amount,reason,created FROM ledger WHERE uid=? ORDER BY id DESC LIMIT 100',(uid,))],'user':self.publicuser(u),'orders':[dict(r,status=visible(r['status'])) for r in c.execute('SELECT o.*, (SELECT remaining FROM sales54 WHERE oid=o.id) AS remaining, (SELECT eta FROM services WHERE id=o.service) AS eta, (SELECT reply IS NOT NULL FROM order_help h WHERE h.oid=o.id ORDER BY h.id DESC LIMIT 1) AS support_answered FROM orders o WHERE uid=? ORDER BY id DESC LIMIT 200',(uid,))],'deposits':[dict(r) for r in c.execute('SELECT id,uid,amount,utr,payer_phone,status,created,reviewed_at,review_note FROM deposits WHERE uid=? ORDER BY id DESC LIMIT 200',(uid,))]}
    if m=='POST' and p=='payment-seen':
     c.execute("UPDATE deposits SET celebrated=1 WHERE uid=? AND id=? AND status='Approved'",(uid,int(a['id'])))
     return {'ok':True}
@@ -870,6 +931,7 @@ class Handler(BaseHTTPRequestHandler):
     match=re.search(r'notiva_session=([a-f0-9]{64})',self.headers.get('Cookie',''));sh=tokenhash(match[1])
     fresh=c.execute('SELECT 1 FROM credential_setup WHERE hash=? AND expires>?',(sh,now())).fetchone()
     if not fresh and (not 1<=len(old)<=256 or not u['password'] or not check_password(old,u['password'])):raise Problem('Enter your current password or sign in again using your linked account',403)
+    c.execute('UPDATE person55 SET api=NULL,recovery=NULL WHERE uid=?',(uid,))
     claim_username(c,uid,a.get('username',''));c.execute('UPDATE users SET password=? WHERE id=?',(password(pw),uid))
     c.execute('DELETE FROM credential_setup WHERE hash IN (SELECT hash FROM sessions WHERE uid=?)',(uid,))
     c.execute('DELETE FROM mini_sessions WHERE hash IN (SELECT hash FROM sessions WHERE uid=? AND hash<>?)',(uid,sh))
@@ -891,49 +953,51 @@ class Handler(BaseHTTPRequestHandler):
     req=str(a['request_id']);
     if not re.fullmatch(r'[a-zA-Z0-9-]{16,80}',req):raise Problem('Invalid request ID')
     existing=c.execute('SELECT id,status FROM orders WHERE uid=? AND request_id=?',(uid,req)).fetchone()
-    if existing:return dict(existing)
+    if existing:return dict(existing,status=visible(existing["status"]))
     s=c.execute('SELECT * FROM services WHERE id=? AND active=1 AND available=1',(str(a['service']),)).fetchone();conf=settings(c)
     if not s or s['type'].lower()!='default':raise Problem('Service unavailable')
     qty=a['qty'];link=str(a['link']).strip();parsed=urllib.parse.urlsplit(link)
     if type(qty)!=int or not s['min']<=qty<=s['max'] or len(link)>1000 or parsed.scheme not in ('http','https') or not parsed.hostname or parsed.username:raise Problem('Invalid link or quantity')
-    total=int((sale(s,conf)*qty/10).quantize(D(1),rounding=ROUND_CEILING));
+    total=quote54(c,u,s,qty,a.get('coupon',''))['total'];provider_cost=cost54(s,qty,conf)
+    if cfg55(c).get('stop'):raise Problem('Checkout paused')
+    if a.get('repeat') is not True and c.execute("SELECT 1 FROM orders WHERE uid=? AND service=? AND link=? AND qty=? AND created>? AND status NOT IN ('Rejected','Refunded')",(uid,s['id'],link,qty,now()-300)).fetchone():raise Problem('Duplicate order within five minutes. Confirm to repeat.',409)
     if total<=0:raise Problem('Invalid service price')
     if total!=a.get('quoted_cents'):raise Problem('Price changed; refresh services and retry',409)
     if s['panel']==2:conf=second(c)
-    if not s['manual'] and (not conf['provider_url'] or not conf['provider_key']):raise Problem('Provider not configured',503)
+    manual=s['manual'] or not conf['provider_url'] or not conf['provider_key']
     oid=c.execute("INSERT INTO orders(uid,service,name,link,qty,total,status,created,request_id) VALUES(?,?,?,?,?,?,'Submitting',?,?)",(uid,s['id'],s['alias'] or s['name'],link,qty,total,now(),req)).lastrowid;credit(c,uid,-total,f'Order #{oid}')
     c.execute('DELETE FROM order_drafts WHERE uid=? AND id=?',(uid,req))
-    if s['manual']:
+    c.execute('INSERT INTO sales54(oid,cost,route,code) VALUES(?,?,?,?)',(oid,None if manual else provider_cost,s['id'],str(a.get('coupon',''))[:30]))
+    if manual:
      c.execute("UPDATE orders SET status='Manual pending' WHERE id=?",(oid,))
      enqueue(c,f'NOTIVA manual service order #{oid} · User #{uid} · ₹{total/100:.2f}')
-     return {'id':oid,'status':'Manual pending'}
+     return {'id':oid,'status':'Processing'}
     enqueue(c,f'🛒 NOTIVA • New order #{oid}\nUser #{uid}\nService: {s["alias"] or s["name"]}\nQuantity: {qty}\nTotal: ₹{total/100:.2f}\nStatus: Submitting — check admin dashboard')
    elif m=='POST' and p=='status':
     order=c.execute('SELECT * FROM orders WHERE id=? AND uid=?',(a['id'],uid)).fetchone()
     if not order or not order['remote']:raise Problem('No provider order to refresh')
-    conf=second(c) if c.execute('SELECT 1 FROM services WHERE id=? AND panel=2',(order['service'],)).fetchone() else settings(c)
+    conf=route54(c,order)
    else:raise Problem('Not found',404)
   if p=='order':
    try:
     resp=provider(conf,'add',service=s['id'][4:] if s['panel']==2 else s['id'],link=link,quantity=qty)
+    if isinstance(resp,dict) and not resp.get('order') and str(resp.get('error','')).strip().lower() in ('not enough funds','not enough balance','insufficient balance','insufficient funds','service unavailable','service is disabled','service not available','invalid service id'):
+     resp=backup54(oid,s,qty,link,total) or resp
     if not isinstance(resp,dict):raise RuntimeError()
     with db(True) as c:
      if c.execute('SELECT status FROM orders WHERE id=?',(oid,)).fetchone()['status']!='Submitting':raise RuntimeError('Order already resolved')
      if resp.get('order'):c.execute("UPDATE orders SET status='Submitted',remote=? WHERE id=?",(str(resp['order']),oid));status='Submitted'
-     elif resp.get('error'):c.execute("UPDATE orders SET status='Rejected' WHERE id=?",(oid,));credit(c,uid,total,f'Rejected order #{oid}');status='Rejected'
+     elif resp.get('error'):
+      c.execute("UPDATE orders SET status='Manual pending' WHERE id=?",(oid,))
+      c.execute('UPDATE sales54 SET cost=NULL WHERE oid=?',(oid,))
+      enqueue(c,f'Order #{oid} · API rejected · Manual delivery or refund required')
      else:raise RuntimeError()
    except Exception:
-    with db(True) as c:c.execute("UPDATE orders SET status='Needs review' WHERE id=? AND status='Submitting'",(oid,))
-    status='Needs review'
-   return {'id':oid,'status':status}
-  if p=='status':
-   resp=provider(conf,'status',order=order['remote']);status=str(resp.get('status',''))[:80] if isinstance(resp,dict) else ''
-   if not status:raise Problem('Provider status unavailable',502)
-   with db(True) as c:
-    c.execute('UPDATE orders SET status=? WHERE id=?',(status,order['id']))
-    if status.lower()=='completed' and order['status'].lower()!='completed':
-     c.execute('INSERT OR IGNORE INTO order_times VALUES(?,?,?)',(order['id'],order['service'],now()-order['created']))
-   return {'status':status}
+    with db(True) as c:
+     if c.execute("UPDATE orders SET status='Needs review' WHERE id=? AND status='Submitting'",(oid,)).rowcount:
+      enqueue(c,f'Order #{oid} · API response uncertain · Check provider before delivery')
+   return {'id':oid,'status':'Processing'}
+  if p=='status':return {'status':visible(sync_order(conf,order))}
  def admin(self,m,p,a):
   if p=='safety' and m=='POST':
    if a.get('op')=='backup' and storage.latest(DB)<now()-60:storage.backup(DB)
@@ -1067,10 +1131,10 @@ class Handler(BaseHTTPRequestHandler):
     c.execute('BEGIN')
     query=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
     queue=query.get('queue',[''])[0];after=max(0,int(query.get('after',[0])[0]));cutoff=now()-600
-    orders_sql="SELECT o.*,u.email FROM orders o JOIN users u ON u.id=o.uid"
+    orders_sql="SELECT o.*,(SELECT route FROM sales54 WHERE oid=o.id) AS fulfilment,u.email FROM orders o JOIN users u ON u.id=o.uid"
     deposits_sql="SELECT (SELECT code FROM direct_upi WHERE dep=d.id) AS upi_code,(SELECT claimed FROM direct_upi WHERE dep=d.id) AS claimed,(SELECT utr FROM fammatches WHERE dep=d.id) AS matched,d.id,d.uid,d.amount,d.utr,d.payer_phone,d.status,d.created,d.reviewed_at,d.review_note,(d.proof IS NOT NULL) AS has_proof,u.email FROM deposits d JOIN users u ON u.id=d.uid"
     if queue=='orders':
-     orders=c.execute(orders_sql+" WHERE o.id>? AND (o.status IN ('Needs review','Manual pending') OR (o.status='Submitting' AND o.created<=?)) ORDER BY o.id LIMIT 51",(after,cutoff)).fetchall()
+     orders=c.execute(orders_sql+" WHERE o.id>? AND (o.status IN ('Needs review','Manual pending','Failed','Cancelled','Partial') OR (o.status='Submitting' AND o.created<=?)) ORDER BY o.id LIMIT 51",(after,cutoff)).fetchall()
     else:orders=c.execute(orders_sql+" ORDER BY o.id DESC LIMIT 500").fetchall()
     if queue=='payments':
      deposits=c.execute(deposits_sql+" WHERE d.id>? AND d.status='Pending' ORDER BY d.id LIMIT 51",(after,)).fetchall()
@@ -1244,21 +1308,22 @@ class Handler(BaseHTTPRequestHandler):
      if len(logo)>180000:raise Problem('Logo must be under 120 KB')
     if not c.execute('UPDATE services SET custom_category=?,custom_platform=?,logo=CASE WHEN ? THEN ? ELSE logo END WHERE id=?',(cat or None,plat or None,'logo' in a,logo,sid)).rowcount:raise Problem('Service not found',404)
    elif p=='manual-review':
-    order=c.execute("SELECT o.* FROM orders o JOIN services s ON s.id=o.service WHERE o.id=? AND s.manual=1",(int(a['id']),)).fetchone();decision=a['decision']
-    if not order or order['status']!='Manual pending' or decision not in ('Completed','Refunded'):raise Problem('Only pending manual orders can be resolved',409)
+    order=c.execute("SELECT * FROM orders WHERE id=?",(int(a['id']),)).fetchone();decision=a['decision']
+    if not order or order['status'] not in ('Manual pending','Needs review','Failed','Cancelled','Partial','Submitted','Pending','Processing','In progress','In Progress','Inprogress') or decision not in ('Completed','Refunded') or (decision=='Refunded' and order['remote'] and order['status'] not in ('Failed','Cancelled','Partial')):raise Problem('Only pending manual orders can be resolved',409)
     if decision=='Refunded':credit(c,order['uid'],order['total'],f'Manual refund #{order["id"]}')
     c.execute('UPDATE orders SET status=? WHERE id=?',(decision,order['id']))
    elif p=='bulk-service':
     ids=a.get('ids',[])
     if not isinstance(ids,list) or not 1<=len(ids)<=1000 or any(not isinstance(i,str) for i in ids):raise Problem('Select up to 1,000 services')
     c.executemany('UPDATE services SET active=? WHERE id=?',[(int(a.get('active') is True),i) for i in ids])
-   elif p=='wallet-credit':
+   elif p in ('wallet-credit','wallet-debit'):
     target=int(a['id']);amount=cents(a['amount']);reason=str(a.get('reason','')).strip();req=str(a.get('request_id',''))
     if not 1<=amount<=10000000 or not 1<=len(reason)<=180 or not re.fullmatch(r'[A-Za-z0-9-]{16,80}',req):raise Problem('Enter valid amount, reason and request ID')
     if not c.execute("SELECT 1 FROM users WHERE id=? AND role='user'",(target,)).fetchone():raise Problem('Customer not found',404)
     if c.execute('SELECT 1 FROM admin_wallet_credits WHERE request_id=?',(req,)).fetchone():return {'ok':True}
+    if p=='wallet-debit':amount=-amount
     c.execute('INSERT INTO admin_wallet_credits(request_id,uid,amount) VALUES(?,?,?)',(req,target,amount))
-    credit(c,target,amount,'Admin credit: '+reason)
+    credit(c,target,amount,('Admin debit: ' if amount<0 else 'Admin credit: ')+reason)
    elif p=='notice':
     conf=settings(c);title=str(a['title']).strip()[:120];msg=str(a['message']).strip()[:2000]
     if not title or not msg:raise Problem('Title and message required')
@@ -1282,10 +1347,389 @@ class Handler(BaseHTTPRequestHandler):
    else:raise Problem('Not found',404)
    actor=self.session(c,admin=True);c.execute('INSERT INTO admin_audit(actor,action,detail,created) VALUES(?,?,?,?)',(actor['id'],p,str(a.get('id',''))[:100],now()))
    return {'ok':True}
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import Encoding,PublicFormat
+def b64v(b):return base64.urlsafe_b64encode(b).decode().rstrip('=')
+def setup54(c):
+ c.executescript("""
+ CREATE TABLE IF NOT EXISTS options54(id INTEGER PRIMARY KEY,body TEXT,secret TEXT);
+ CREATE TABLE IF NOT EXISTS members54(uid INTEGER PRIMARY KEY,vip INTEGER DEFAULT 0,discount INTEGER DEFAULT 0,blocked INTEGER DEFAULT 0,seen INTEGER DEFAULT 0,day INTEGER DEFAULT 0);
+ CREATE TABLE IF NOT EXISTS sales54(oid INTEGER PRIMARY KEY,cost INTEGER,route TEXT,remaining INTEGER,code TEXT,share TEXT,expires INTEGER);
+ CREATE TABLE IF NOT EXISTS jobs54(id INTEGER PRIMARY KEY,oid INTEGER,kind TEXT,state TEXT DEFAULT 'Pending',UNIQUE(oid,kind));
+ CREATE TABLE IF NOT EXISTS devices54(endpoint TEXT PRIMARY KEY,uid INTEGER,body TEXT);
+ CREATE TABLE IF NOT EXISTS alerts54(id INTEGER PRIMARY KEY,uid INTEGER,body TEXT);
+ CREATE TRIGGER IF NOT EXISTS changed54 AFTER UPDATE OF status ON orders WHEN new.status!=old.status BEGIN
+ INSERT INTO alerts54(uid,body) SELECT new.uid,'Order #NV'||new.id||' · '||new.status WHERE new.status IN ('Completed','Refunded','Partial','Cancelled','Failed') AND EXISTS(SELECT 1 FROM devices54 WHERE uid=new.uid);
+ INSERT OR IGNORE INTO order_times SELECT new.id,new.service,max(1,strftime('%s','now')-new.created) WHERE new.status='Completed';
+ UPDATE jobs54 SET state='Closed' WHERE oid=new.id AND kind='Cancel' AND new.status IN ('Completed','Refunded');
+ END;
+ """)
+ c.execute("UPDATE jobs54 SET state='Pending' WHERE state='Sending'")
+ c.execute("INSERT OR IGNORE INTO options54 VALUES(1,'{}',?)",(b64v(ec.generate_private_key(ec.SECP256R1()).private_numbers().private_value.to_bytes(32,'big')),))
+def options(c):return json.loads(c.execute('SELECT body FROM options54').fetchone()[0])
+def member(c,uid):return dict(c.execute('SELECT * FROM members54 WHERE uid=?',(uid,)).fetchone() or {})
+def day54():return (now()+19800)//86400
+def cost54(s,qty,conf):
+ if s['manual'] or s['rate'] is None:return None
+ return int((D(s['rate'])*qty*(1 if s['panel']==2 else D(conf['fx']))/10).quantize(D(1),rounding=ROUND_CEILING))
+def quote54(c,u,s,q,code):
+ if type(q)!=int or not s['min']<=q<=s['max']:raise Problem('Invalid quantity')
+ opt=options(c);v=member(c,u['id'])
+ base=int((sale(s,settings(c))*q/10).quantize(D(1),rounding=ROUND_CEILING))
+ code=str(code).strip().upper()
+ if code and (code!=opt.get('coupon') or not opt.get('promo')):raise Problem('Invalid coupon')
+ choices={'Standard':0,'Member':v.get('discount',0),'VIP':opt.get('vip',0) if v.get('vip') else 0,'Coupon':opt.get('promo',0) if code else 0,'Bulk':opt.get('bulk',0) if 0<opt.get('minimum',0)<=q else 0,'Flash':opt.get('flash',0) if now()<opt.get('end',0) else 0}
+ return discount55(c,u,s,q,base,choices)
+def route54(c,o):
+ x=c.execute('SELECT route FROM sales54 WHERE oid=?',(o['id'],)).fetchone()
+ return second(c) if ((x and x[0]) or o['service']).startswith('p2::') else settings(c)
+def backup54(oid,s,qty,link,total):
+ with db(True) as c:
+  sid=options(c).get('routes',{}).get(s['id'])
+  other=c.execute('SELECT * FROM services WHERE id=? AND available=1 AND active=1 AND manual=0 AND panel!=? AND min<=? AND max>=?',(sid,s['panel'],qty,qty)).fetchone()
+  if not other or other['type'].lower()!='default':return {}
+  options55=cfg55(c);cost=cost54(other,qty,settings(c))
+  if cost is None or cost>total-total*options55.get('cash',0)//100-total*options55.get('loyal',0)//100:return {}
+  conf=second(c) if other['panel']==2 else settings(c)
+  if not conf['provider_key'] or not conf['provider_url']:return {}
+  c.execute('UPDATE sales54 SET route=?,cost=? WHERE oid=?',(sid,cost,oid))
+ return provider(conf,'add',service=sid[4:] if other['panel']==2 else sid,link=link,quantity=qty)
+def report54(c):
+ result={}
+ day=day54()
+ for label,start in [('Today',day),('Week',day-(day+3)%7),('Month',day-int(time.strftime('%d',time.gmtime(now()+19800)))+1)]:
+  row=c.execute("""SELECT count(*),coalesce(sum(total),0),coalesce(sum(total-cost),0),count(*)-count(cost) FROM orders LEFT JOIN sales54 ON oid=orders.id WHERE status='Completed' AND created>=?""",(start*86400-19800,)).fetchone()
+  result[label]=list(row)
+ return result
+def desk54(h,m,p,a):
+ with db(m=='POST') as c:
+  opt=options(c)
+  if p=='track54':
+   o=c.execute("SELECT o.id,o.status,o.qty,x.remaining,s.eta FROM sales54 x JOIN orders o ON o.id=x.oid LEFT JOIN services s ON s.id=o.service WHERE x.share=? AND expires>?",(tokenhash(str(a['token'])),now())).fetchone()
+   if not o:raise Problem('Tracking link expired or revoked',404)
+   return dict(o,status=visible(o['status']))
+  admin=p=='admin/desk54'
+  u=h.session(c,admin=admin);uid=u['id'];op=a.get('op','')
+  if admin:
+   if m=='GET':
+    return dict(options=opt,stats=report54(c),online=c.execute('SELECT count(*) FROM members54 WHERE seen>? AND blocked=0',(now()-90,)).fetchone()[0],jobs=[dict(r) for r in c.execute("SELECT j.*,o.uid,o.name,o.remote,o.link,o.status,x.route FROM jobs54 j JOIN orders o ON o.id=j.oid LEFT JOIN sales54 x ON x.oid=o.id WHERE state='Pending'")],members=[dict(r) for r in c.execute('SELECT uid,vip,discount,blocked FROM members54 WHERE vip OR discount OR blocked')],backup=storage.latest(DB))
+   if op=='settings':
+    cfg={k:int(a.get(k) or 0) for k in ('vip','promo','bulk','flash','first','minimum','end')}
+    if any(not 0<=cfg[k]<=90 for k in ('vip','promo','bulk','flash','first')) or not 0<=cfg['minimum']<=10**9 or not 0<=cfg['end']<=4102444800:raise Problem('Check discount or expiry')
+    cfg.update(auto_refill=a.get('auto_refill') is True,daily=cents(a.get('daily') or '0'),coupon=str(a.get('coupon','')).strip().upper(),maintenance=a.get('maintenance')==True,routes={})
+    if cfg['daily']>100000 or not re.fullmatch('[A-Z0-9_-]{0,30}',cfg['coupon']):raise Problem('Check daily reward or coupon')
+    for line in a.get('routes','').splitlines():
+     if not line.strip():continue
+     x,y=line.split()
+     if c.execute("SELECT count(distinct panel) FROM services WHERE id IN (?,?) AND manual=0 AND lower(type)='default'",(x,y)).fetchone()[0]!=2:raise Problem('Map existing services on different panels')
+     cfg['routes'][x]=y
+    c.execute('UPDATE options54 SET body=?',(json.dumps(cfg),))
+   elif op=='member':
+    target=int(a['id']);d=int(a.get('discount') or 0)
+    if not 0<=d<=90 or not c.execute("SELECT 1 FROM users WHERE id=? AND role='user'",(target,)).fetchone():raise Problem('Check customer ID and discount')
+    c.execute('INSERT INTO members54(uid,vip,discount,blocked) VALUES(?,?,?,?) ON CONFLICT(uid) DO UPDATE SET vip=excluded.vip,discount=excluded.discount,blocked=excluded.blocked',(target,int(bool(a.get('vip'))),d,int(bool(a.get('blocked')))))
+    if a.get('blocked'):
+     c.execute('DELETE FROM sessions WHERE uid=?',(target,));c.execute('DELETE FROM devices54 WHERE uid=?',(target,))
+   elif op=='job':
+    j=c.execute("SELECT j.*,o.status,o.uid,o.total FROM jobs54 j JOIN orders o ON o.id=j.oid WHERE j.id=? AND state='Pending'",(int(a['id']),)).fetchone()
+    if not j:raise Problem('Already handled')
+    if a['accept'] and j['kind']=='Cancel':
+     if j['status'] in ('Completed','Refunded','Rejected','Submitting'):raise Problem('Check order status')
+     credit(c,j['uid'],j['total'],f"Cancellation #{j['oid']}")
+     c.execute("UPDATE orders SET status='Refunded' WHERE id=?",(j['oid'],))
+    c.execute('UPDATE jobs54 SET state=? WHERE id=?',('Done' if a['accept'] else 'Declined',j['id']))
+   elif op=='cost':
+    if not c.execute("SELECT 1 FROM orders WHERE id=?",(int(a['id']),)).fetchone():raise Problem('Unknown order')
+    c.execute('INSERT INTO sales54(oid,cost) VALUES(?,?) ON CONFLICT(oid) DO UPDATE SET cost=excluded.cost',(int(a['id']),cents(a['cost'])))
+   else:raise Problem('Invalid operation')
+   c.execute('INSERT INTO admin_audit(actor,action,detail,created) VALUES(?,?,?,?)',(uid,'desk-'+op,str(a.get('id','')),now()))
+   return {'ok':True}
+  if m=='GET':
+   key=c.execute('SELECT secret FROM options54').fetchone()[0]
+   pub=ec.derive_private_key(int.from_bytes(base64.urlsafe_b64decode(key+'='),'big'),ec.SECP256R1()).public_key().public_bytes(Encoding.X962,PublicFormat.UncompressedPoint)
+   return dict(key=b64v(pub),member=member(c,uid),day=day54(),offers={k:v for k,v in opt.items() if k not in ('coupon','routes')},jobs=[dict(r) for r in c.execute('SELECT oid,kind,state FROM jobs54 JOIN orders ON orders.id=oid WHERE uid=? ORDER BY jobs54.id DESC LIMIT 100',(uid,))])
+  if op=='pulse':
+   c.execute('INSERT INTO members54(uid,seen) VALUES(?,?) ON CONFLICT(uid) DO UPDATE SET seen=excluded.seen',(uid,now()))
+  elif op=='quote':
+   s=c.execute('SELECT * FROM services WHERE id=? AND active AND available',(a['service'],)).fetchone()
+   if not s:raise Problem('Unavailable')
+   return quote54(c,u,s,a['qty'],a.get('coupon',''))
+  elif op=='daily':
+   if not opt.get('daily') or u['is_guest'] or member(c,uid).get('day',0)>=day54():raise Problem('Not eligible today')
+   c.execute('INSERT INTO members54(uid,day) VALUES(?,?) ON CONFLICT(uid) DO UPDATE SET day=excluded.day',(uid,day54()))
+   credit(c,uid,opt['daily'],'Daily check-in')
+  elif op=='ledger':return dict(rows=[dict(r) for r in c.execute('SELECT * FROM ledger WHERE uid=? AND id<? ORDER BY id DESC LIMIT 50',(uid,int(a.get('before') or 2**62)))])
+  elif op=='device':
+   sub=a['sub'];url=sub['endpoint']
+   if not re.fullmatch(r'https://(?:fcm\.googleapis\.com|updates\.push\.services\.mozilla\.com|web\.push\.apple\.com)/[a-zA-Z0-9:_/=.~-]{1,3000}',url) or len(json.dumps(sub))>5000:raise Problem('Unsupported push service')
+   if a.get('remove'):c.execute('DELETE FROM devices54 WHERE endpoint=? AND uid=?',(url,uid))
+   else:c.execute('INSERT OR REPLACE INTO devices54 VALUES(?,?,?)',(url,uid,json.dumps(dict(endpoint=url,keys={k:sub['keys'][k] for k in ('auth','p256dh')}))))
+  else:
+   o=c.execute('SELECT * FROM orders WHERE id=? AND uid=?',(int(a['id']),uid)).fetchone()
+   if not o:raise Problem('Order not found')
+   if op in ('share','revoke'):
+    t=secrets.token_urlsafe(32) if op=='share' else ''
+    c.execute('INSERT INTO sales54(oid,share,expires) VALUES(?,?,?) ON CONFLICT(oid) DO UPDATE SET share=excluded.share,expires=excluded.expires',(o['id'],tokenhash(t) if t else None,now()+604800))
+    return {'token':t}
+   if not ((op=='Refill' and o['status']=='Completed') or (op=='Cancel' and o['status'] in ('Processing','Submitted','Manual pending','Needs review','Pending','In progress','In Progress'))):raise Problem('Request unavailable')
+   if not c.execute('INSERT OR IGNORE INTO jobs54(oid,kind) VALUES(?,?)',(o['id'],op)).rowcount:raise Problem('Request already sent')
+   if op=='Refill' and opt.get('auto_refill') and o['remote']:
+    c.execute("UPDATE jobs54 SET state='Sending' WHERE oid=? AND kind='Refill'",(o['id'],))
+    return dict(send=True,conf=route54(c,o),remote=o['remote'])
+   enqueue(c,f"{op} request for order #{o['id']} · Check admin")
+  return {'ok':True}
+def push54():
+ from pywebpush import webpush
+ while True:
+  try:
+   with db() as c:
+    r=c.execute('SELECT * FROM alerts54 ORDER BY id LIMIT 1').fetchone()
+    if r:
+     devices=c.execute('SELECT * FROM devices54 WHERE uid=?',(r['uid'],)).fetchall()
+     key=c.execute('SELECT secret FROM options54').fetchone()[0]
+   if r:
+    for dev in devices:
+     try:webpush(subscription_info=json.loads(dev['body']),data=r['body'],vapid_private_key=key,vapid_claims={'sub':'https://notiva.online'},timeout=8)
+     except Exception as e:
+      if getattr(getattr(e,'response',None),'status_code',0) in (404,410):
+       with db(True) as c:c.execute('DELETE FROM devices54 WHERE endpoint=?',(dev['endpoint'],))
+      else:print('Push delivery failed',flush=True)
+    with db(True) as c:c.execute('DELETE FROM alerts54 WHERE id=?',(r['id'],))
+  except Exception:print('Push queue unavailable',flush=True)
+  time.sleep(3)
+
 import direct_pay
+import pyotp
+def install55(c):
+ c.executescript("""
+ CREATE TABLE IF NOT EXISTS shop55(id INTEGER PRIMARY KEY,opts TEXT);
+ INSERT OR IGNORE INTO shop55 VALUES(1,'{}');
+ CREATE TABLE IF NOT EXISTS person55(uid INTEGER PRIMARY KEY,reseller INTEGER DEFAULT 0,staff INTEGER DEFAULT 0,discount INTEGER DEFAULT 0,api TEXT UNIQUE,recovery TEXT UNIQUE,otp TEXT,pending TEXT,laststep INTEGER DEFAULT 0,points INTEGER DEFAULT 0);
+ CREATE TABLE IF NOT EXISTS sessions55(hash TEXT PRIMARY KEY,uid INTEGER,device TEXT,created INTEGER);
+ CREATE TABLE IF NOT EXISTS notes55(id INTEGER PRIMARY KEY,uid INTEGER,msg TEXT,created INTEGER);
+ CREATE TABLE IF NOT EXISTS gifts55(hash TEXT PRIMARY KEY,value INTEGER,uid INTEGER);
+ CREATE TABLE IF NOT EXISTS tickets55(id INTEGER PRIMARY KEY,uid INTEGER,body TEXT,reply TEXT,created INTEGER);
+ CREATE TABLE IF NOT EXISTS reviews55(oid INTEGER PRIMARY KEY,service TEXT,stars INTEGER,body TEXT);
+ CREATE TABLE IF NOT EXISTS plans55(id INTEGER PRIMARY KEY,uid INTEGER,body TEXT,due INTEGER,state TEXT,UNIQUE(uid,body));
+ CREATE TABLE IF NOT EXISTS earn55(oid INTEGER PRIMARY KEY,cash INTEGER,pts INTEGER);
+ CREATE TRIGGER IF NOT EXISTS reward55 AFTER UPDATE OF status ON orders WHEN new.status='Completed' AND old.status!='Completed' AND NOT EXISTS(SELECT 1 FROM earn55 WHERE oid=new.id) BEGIN
+ INSERT INTO earn55 SELECT new.id,new.total*coalesce(json_extract(opts,'$.cash'),0)/100,new.total*coalesce(json_extract(opts,'$.loyal'),0)/100 FROM shop55;
+ INSERT INTO person55(uid,points) VALUES(new.uid,(SELECT pts FROM earn55 WHERE oid=new.id)) ON CONFLICT(uid) DO UPDATE SET points=points+excluded.points;
+ UPDATE users SET balance=balance+(SELECT cash FROM earn55 WHERE oid=new.id) WHERE id=new.uid;
+ INSERT INTO ledger(uid,amount,reason,created) SELECT new.uid,cash,'Cashback #'||new.id,unixepoch() FROM earn55 WHERE oid=new.id AND cash>0;
+ END;
+ UPDATE plans55 SET state='Interrupted · verify history' WHERE state='Sending';
+ CREATE INDEX IF NOT EXISTS recent55 ON orders(uid,created);
+ """)
+def cfg55(c):return json.loads(c.execute('SELECT opts FROM shop55').fetchone()[0])
+def person55(c,i):return dict(c.execute('SELECT * FROM person55 WHERE uid=?',(i,)).fetchone() or {})
+def note55(c,i,msg):
+ c.execute('INSERT INTO notes55(uid,msg,created) VALUES(?,?,?)',(i,msg,now()))
+ if c.execute('SELECT 1 FROM devices54 WHERE uid=?',(i,)).fetchone():c.execute('INSERT INTO alerts54(uid,body) VALUES(?,?)',(i,'New private message in Notiva'))
+def discount55(c,u,s,q,base,choices):
+ opt=cfg55(c);v=person55(c,u['id'])
+ if v.get('reseller'):choices['Reseller']=v['discount']
+ if opt.get('threshold'):
+  start=day54()-int(time.strftime('%d',time.gmtime(now()+19800)))+1
+  if c.execute("SELECT coalesce(sum(total),0) FROM orders WHERE uid=? AND status='Completed' AND created>=?",(u['id'],start*86400-19800)).fetchone()[0]>=opt['threshold']:choices['Monthly VIP']=options(c).get('vip',0)
+ for sid,n,p in opt.get('packs',[]):
+  if sid==s['id'] and q==n:choices['Bundle']=p
+ label=max(choices,key=choices.get);pct=choices[label];total=(base*(100-pct)+99)//100
+ cost=cost54(s,q,settings(c))
+ if opt.get('guard',True) and cost is not None and total-total*opt.get('cash',0)//100-total*opt.get('loyal',0)//100<cost:raise Problem('Price below fulfilment cost. Contact support.')
+ return dict(total=total,base=base,label=label,pct=pct)
+def otp55(c,u,code):
+ v=person55(c,u['id'])
+ if v.get('otp'):
+  if not pyotp.TOTP(v['otp']).verify(str(code)) or not c.execute('UPDATE person55 SET laststep=? WHERE uid=? AND laststep<?',(now()//30,u['id'],now()//30)).rowcount:raise Problem('Enter a fresh authenticator code',403)
+def login55(c,h,u,a,t):
+ if u['role']=='admin':otp55(c,u,a.get('otp',''))
+ device=h.headers.get('User-Agent','Unknown')[:160]
+ if not c.execute('SELECT 1 FROM sessions55 WHERE uid=? AND device=?',(u['id'],device)).fetchone():
+  note55(c,u['id'],'New browser sign-in · '+device)
+  if u['role']=='admin':enqueue(c,'New admin browser sign-in. Review active sessions.')
+ c.execute('INSERT INTO sessions55 VALUES(?,?,?,?)',(tokenhash(t),u['id'],device,now()))
+def rows55(c,sql,*args):return [dict(r) for r in c.execute(sql,args)]
+def export55(c):
+ from openpyxl import Workbook
+ book=Workbook();book.remove(book.active)
+ for name,sql in [('Customers',"SELECT id,username,name,balance AS wallet_paise,created FROM users WHERE role='user'"),('Orders','SELECT id,uid,name,qty,total AS total_paise,status,created FROM orders')]:
+  sh=book.create_sheet(name);cur=c.execute(sql);sh.append([x[0] for x in cur.description])
+  for r in cur:sh.append(["'"+x if isinstance(x,str) and x.lstrip().startswith(('=','+','-','@')) else x for x in r])
+  sh.freeze_panes='A2';sh.auto_filter.ref=sh.dimensions
+ buf=io.BytesIO();book.save(buf);return dict(file=base64.b64encode(buf.getvalue()).decode())
+def internal55(uid,a):
+ h=object.__new__(Handler);h.headers={}
+ def buyer(c):
+  u=c.execute("SELECT * FROM users WHERE id=? AND role='user'",(uid,)).fetchone()
+  if not u or member(c,uid).get('blocked'):raise Problem('Account unavailable',403)
+  return u
+ h.session=buyer
+ return h.route('POST','order',a)
+def plus55(h,a):
+ op=a.get('op','view')
+ with db(True) as c:
+  if op=='recover':
+   u=c.execute("SELECT u.id FROM users u JOIN person55 p ON p.uid=u.id WHERE recovery=? AND role='user'",(tokenhash(str(a['code'])),)).fetchone()
+   if not u or not 10<=len(a['password'])<=256:raise Problem('Check recovery code and password length')
+   c.execute('UPDATE users SET password=? WHERE id=?',(password(a['password']),u[0]))
+   c.execute('UPDATE person55 SET recovery=NULL,api=NULL WHERE uid=?',(u[0],))
+   for table in ('sessions','devices54'):c.execute('DELETE FROM '+table+' WHERE uid=?',(u[0],))
+   return {'ok':True}
+  u=h.session(c);i=u['id'];admin=u['role']=='admin';v=person55(c,i);staff=admin or v.get('staff');opt=cfg55(c)
+  c.execute('INSERT OR IGNORE INTO person55(uid) VALUES(?)',(i,))
+  if op in ('key','backup','enroll','disable','confirm'):
+   with LOCK:
+    k='sensitive:'+str(i);recent=[x for x in LIMITS.get(k,[]) if x>now()-60];LIMITS[k]=recent+[now()]
+    if len(recent)>=8:raise Problem('Try again later',429)
+  if op=='view':
+   r=dict(admin=admin,staff=bool(staff),reseller=bool(v.get('reseller')),points=v.get('points',0),otp=bool(v.get('otp')),packs=opt.get('packs',[]),notes=rows55(c,'SELECT msg,created FROM notes55 WHERE uid=? ORDER BY id DESC LIMIT 40',i),tickets=rows55(c,'SELECT * FROM tickets55 WHERE uid=? OR ? ORDER BY reply IS NULL DESC,id DESC LIMIT 100',i,int(bool(staff))),devices=rows55(c,'SELECT s.rowid AS id,d.device,d.created,s.expires FROM sessions s LEFT JOIN sessions55 d ON s.hash=d.hash WHERE s.uid=? AND expires>?',i,now()),plans=rows55(c,'SELECT id,due,state,body FROM plans55 WHERE uid=? ORDER BY id DESC LIMIT 30',i))
+   if admin:
+    r.update(opts=opt,people=rows55(c,"SELECT u.id,u.username,u.name,p.reseller,p.discount,p.staff,sum(CASE WHEN o.status='Completed' THEN o.total ELSE 0 END) AS spent FROM users u LEFT JOIN person55 p ON p.uid=u.id LEFT JOIN orders o ON o.uid=u.id WHERE u.role='user' GROUP BY u.id ORDER BY spent DESC"),**stats55(c))
+   return r
+  if op=='service':
+   sid=str(a['service'])
+   return dict(reviews=rows55(c,'SELECT stars,body FROM reviews55 WHERE service=? ORDER BY oid DESC LIMIT 30',sid),speed=c.execute('SELECT avg(duration) FROM order_times WHERE service=?',(sid,)).fetchone()[0])
+  if op=='revoke':c.execute('DELETE FROM sessions WHERE rowid=? AND uid=?',(int(a['id']),i))
+  elif op in ('key','backup','enroll','disable'):
+   if not u['password'] or not check_password(a['password'],u['password']):raise Problem('Incorrect password')
+   if op=='key' and v.get('reseller') or op=='backup' and not admin:
+    token=secrets.token_urlsafe(32);col='api' if op=='key' else 'recovery'
+    c.execute('UPDATE person55 SET '+col+'=? WHERE uid=?',(tokenhash(token),i));return dict(secret=token)
+   if not admin:raise Problem('Not permitted')
+   otp55(c,u,a.get('otp',''))
+   if op=='disable':c.execute('UPDATE person55 SET otp=NULL,pending=NULL WHERE uid=?',(i,))
+   else:
+    key=pyotp.random_base32();c.execute('UPDATE person55 SET pending=? WHERE uid=?',(key,i));return dict(secret=key)
+  elif op=='confirm' and admin:
+   if not v.get('pending') or not pyotp.TOTP(v['pending']).verify(str(a['otp'])):raise Problem('Invalid code')
+   c.execute('UPDATE person55 SET otp=pending,pending=NULL WHERE uid=?',(i,))
+   match=re.search(r'notiva_session=([a-f0-9]{64})',h.headers.get('Cookie',''))
+   if match:c.execute('DELETE FROM sessions WHERE uid=? AND hash<>?',(i,tokenhash(match[1])))
+  elif op=='ticket':
+   body=str(a['body']).strip()[:1000]
+   if not body or c.execute('SELECT count(*) FROM tickets55 WHERE uid=? AND reply IS NULL',(i,)).fetchone()[0]>=5:raise Problem('Enter a message or wait for open tickets')
+   c.execute('INSERT INTO tickets55(uid,body,created) VALUES(?,?,?)',(i,body,now()));enqueue(c,f'New support ticket · User #{i}')
+  elif op=='reply' and staff:
+   j=c.execute('SELECT * FROM tickets55 WHERE id=? AND reply IS NULL',(int(a['id']),)).fetchone();body=str(a['body']).strip()[:1000]
+   if not j or not body:raise Problem('Check ticket and reply')
+   c.execute('UPDATE tickets55 SET reply=? WHERE id=?',(body,j['id']));note55(c,j['uid'],f"Ticket #{j['id']} · "+body)
+  elif op=='review':
+   o=c.execute("SELECT service FROM orders WHERE uid=? AND id=? AND status='Completed'",(i,int(a['id']))).fetchone()
+   if not o or not 1<=int(a['stars'])<=5:raise Problem('Completed order and rating required')
+   c.execute('INSERT OR REPLACE INTO reviews55 VALUES(?,?,?,?)',(int(a['id']),o[0],int(a['stars']),str(a['body'])[:280]))
+  elif op=='redeem':
+   key=tokenhash(str(a['code']).strip());gift=c.execute('SELECT value FROM gifts55 WHERE hash=? AND uid IS NULL',(key,)).fetchone()
+   if not gift or u['is_guest']:raise Problem('Sign in and check the gift code')
+   c.execute('UPDATE gifts55 SET uid=? WHERE hash=?',(i,key));credit(c,i,gift[0],'Gift code')
+  elif op=='points':
+   if not v.get('points'):raise Problem('No points')
+   credit(c,i,v['points'],'Loyalty points');c.execute('UPDATE person55 SET points=0 WHERE uid=?',(i,))
+  elif op=='schedule':
+   due=int(a['due']);item=a['item']
+   if not isinstance(item,dict) or not all(k in item for k in ('service','qty','request_id','link','quoted_cents')):raise Problem('Invalid order')
+   if u['is_guest'] or not now()+20<due<now()+7776000 or len(json.dumps(item))>3000 or c.execute("SELECT count(*) FROM plans55 WHERE uid=? AND state='Waiting'",(i,)).fetchone()[0]>=50:raise Problem('Use a registered account and schedule within 90 days')
+   if not c.execute("INSERT OR IGNORE INTO plans55(uid,body,due,state) VALUES(?,?,?,'Waiting')",(i,json.dumps(item),due)).rowcount:raise Problem('Already scheduled')
+  elif op=='unschedule':c.execute("UPDATE plans55 SET state='Cancelled' WHERE id=? AND uid=? AND state='Waiting'",(int(a['id']),i))
+  elif admin:
+   if op=='stats':return stats55(c)
+   c.execute('INSERT INTO admin_audit(actor,action,detail,created) VALUES(?,?,?,?)',(i,'v55-'+str(op)[:25],str(a.get('id',''))[:20],now()))
+   if op=='export':return export55(c)
+   if op=='gift':
+    amount=cents(a['amount'])
+    if not 1<=amount<=10000000:raise Problem('Enter ₹0.01–100000')
+    key=secrets.token_urlsafe(18);c.execute('INSERT INTO gifts55 VALUES(?,?,NULL)',(tokenhash(key),amount));return dict(secret=key)
+   if op=='person':
+    target=int(a['id']);d=int(a['discount'])
+    if not 0<=d<=90 or not c.execute("SELECT 1 FROM users WHERE id=? AND role='user' AND is_guest=0",(target,)).fetchone():raise Problem('Choose registered customer and valid discount')
+    reseller=int(bool(a.get('reseller')))
+    c.execute('INSERT INTO person55(uid,reseller,staff,discount) VALUES(?,?,?,?) ON CONFLICT(uid) DO UPDATE SET staff=excluded.staff,reseller=excluded.reseller,discount=excluded.discount,api=CASE WHEN excluded.reseller THEN api END',(target,reseller,int(bool(a.get('staff'))),d))
+    if a.get('msg'):note55(c,target,str(a['msg'])[:500])
+   elif op=='spend':return dict(rows=rows55(c,'SELECT id,name,total,status,created FROM orders WHERE uid=? ORDER BY id DESC',int(a['id'])))
+   elif op in ('config','stop'):
+    if op=='stop':opt['stop']=not opt.get('stop')
+    else:
+     for k in ('cash','loyal','hours'):
+      opt[k]=int(a[k])
+      if not 0<=opt[k]<=(8760 if k=='hours' else 50):raise Problem('Invalid reward or time')
+     opt.update(guard=bool(a.get('guard')),sync=bool(a.get('sync')),low=float(decimalval(a['low'])),threshold=cents(a['threshold']),packs=[])
+     for line in a['packs'].splitlines():
+      if not line.strip():continue
+      sid,n,p=line.split();n=int(n);p=int(p)
+      if not 0<p<=90 or not c.execute('SELECT 1 FROM services WHERE id=? AND min<=? AND max>=?',(sid,n,n)).fetchone():raise Problem('Check bundle')
+      opt['packs'].append([sid,n,p])
+    c.execute('UPDATE shop55 SET opts=?',(json.dumps(opt),))
+   else:raise Problem('Unknown action')
+  else:raise Problem('Not allowed',403)
+  return {'ok':True}
+def stats55(c):
+ hours=cfg55(c).get('hours')
+ slow=rows55(c,"SELECT service,name,count(*) AS n FROM orders WHERE created<? AND status IN ('Submitted','Processing','Manual pending','Needs review','Submitting','Pending') GROUP BY service ORDER BY n DESC LIMIT 30",now()-hours*3600) if hours else []
+ return dict(slow=slow,days=rows55(c,"SELECT (created+19800)/86400 AS day,sum(total) AS sales FROM orders WHERE status='Completed' AND created>=? GROUP BY day",(day54()-13)*86400-19800),top=rows55(c,"SELECT name,count(*) AS n FROM orders WHERE status='Completed' GROUP BY service ORDER BY n DESC LIMIT 8"),day=day54())
+
+def reseller55(h,a):
+ key=h.headers.get('Authorization','')
+ with db() as c:
+  u=c.execute("SELECT u.* FROM person55 p JOIN users u ON u.id=p.uid WHERE p.api=? AND p.reseller=1 AND u.role='user'",(tokenhash(key[7:]),)).fetchone()
+  if not key.startswith('Bearer ') or not u or member(c,u['id']).get('blocked'):raise Problem('Invalid reseller key',403)
+  op=a.get('action')
+  if op=='balance':return dict(balance_paise=u['balance'])
+  if op=='services':return dict(services=catalog(c))
+  if op=='status':
+   o=c.execute('SELECT id,status,total FROM orders WHERE id=? AND uid=?',(int(a['id']),u['id'])).fetchone()
+   if not o:raise Problem('Unknown order')
+   return dict(o,status=visible(o['status']))
+  if op=='quote':
+   s=c.execute('SELECT * FROM services WHERE id=? AND active AND available',(str(a['service']),)).fetchone()
+   if not s:raise Problem('Unavailable')
+   return quote54(c,u,s,a['qty'],a.get('coupon',''))
+  if op!='add':raise Problem('Unknown action')
+ return internal55(u['id'],a)
+def dispatch55():
+ with db(True) as c:
+  if cfg55(c).get('stop') or options(c).get('maintenance'):return
+  row=c.execute("SELECT * FROM plans55 WHERE state='Waiting' AND due<=? ORDER BY due LIMIT 1",(now(),)).fetchone()
+  if not row:return
+  c.execute("UPDATE plans55 SET state='Sending' WHERE id=?",(row['id'],))
+ try:status='Order #'+str(internal55(row['uid'],json.loads(row['body']))['id'])
+ except Problem as e:status=str(e)
+ except Exception:status='Verify order history before retrying'
+ with db(True) as c:
+  c.execute('UPDATE plans55 SET state=? WHERE id=?',(status,row['id']));note55(c,row['uid'],'Scheduled order · '+status)
+def monitor55():
+ while True:
+  try:
+   with db() as c:opt=cfg55(c);panels=[settings(c),second(c)]
+   for n,conf in enumerate(panels,1):
+    if not conf['provider_key']:continue
+    if opt.get('sync'):
+     try:object.__new__(Handler).admin('POST','sync',dict(panel=n))
+     except Exception:print('Catalogue sync failed',n,flush=True)
+    if opt.get('low'):
+     try:
+      x=provider(conf,'balance')
+      if float(x['balance'])<opt['low']:
+       with db(True) as c:enqueue(c,f"Panel {n} low balance · {x['balance']} {x.get('currency','')}")
+     except Exception:print('Balance check failed',n,flush=True)
+   if opt.get('hours'):
+    with db(True) as c:
+     late=c.execute("SELECT count(*) FROM orders WHERE created<? AND status IN ('Submitted','Processing','Manual pending','Needs review','Submitting','Pending')",(now()-opt['hours']*3600,)).fetchone()[0]
+     if late:enqueue(c,f"{late} orders older than {opt['hours']} hours. Check admin orders.")
+  except Exception:print('Monitor failed',flush=True)
+  time.sleep(1800)
+def planner55():
+ while True:
+  try:dispatch55()
+  except Exception:print('Schedule check failed',flush=True)
+  time.sleep(10)
+
+
 if __name__=='__main__':
  init()
 
 
  threading.Thread(target=storage.periodic,args=(DB,),daemon=True).start()
+ for job in (planner55,monitor55):threading.Thread(target=job,daemon=True).start()
+ threading.Thread(target=push54,daemon=True).start()
+ threading.Thread(target=order_worker,daemon=True).start()
  threading.Thread(target=telegram_worker,daemon=True).start();threading.Thread(target=tg_poll,args=('admin',),daemon=True).start();port=int(os.environ.get('PORT','8080'));print(f'NOTIVA listening on {port}',flush=True);ThreadingHTTPServer((os.environ.get('HOST','0.0.0.0'),port),Handler).serve_forever()
