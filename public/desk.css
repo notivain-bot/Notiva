@@ -1,0 +1,21 @@
+dialog.desk54{background:#f3f6fd!important;color:#162848!important;border:0;border-radius:24px;width:min(94vw,520px)!important;max-height:88dvh!important;padding:13px!important;margin:auto!important;box-shadow:0 22px 80px #0c163f44;font:15px/1.5 system-ui;overflow:auto;box-sizing:border-box}
+dialog.desk54:not([open]){display:none!important}
+.desk54::backdrop{background:#0a173480;backdrop-filter:blur(5px)}
+.desk54 header,.desk54 section{position:static!important;display:block;background:white!important;color:#162848!important;padding:16px;border-radius:18px;margin:0 0 10px;overflow-wrap:anywhere}
+.desk54 header button{float:right;width:auto!important}
+.desk54 h2,.desk54 h3{color:#172649;margin:4px 0 12px}
+.desk54 button,.tools54 button,#hub54,#launch54{background:#493cc0!important;color:white!important;border:none;border-radius:13px;font:600 14px/1.3 system-ui;padding:12px;cursor:pointer;min-height:42px;white-space:normal}
+.desk54 button:disabled{opacity:.5}
+.desk54 label{display:block;margin:10px 0;font:600 13px system-ui}
+.desk54 input:not([type=checkbox]),.desk54 textarea,.desk54 select,#coupon54{display:block;width:100%;padding:11px;border:1px solid #ccd7ed;background:white;color:#15254c;border-radius:12px;box-sizing:border-box;font:15px system-ui;min-width:0}
+.desk54 input[type=checkbox]{width:18px;height:18px;vertical-align:middle}
+.tools54,.pair54,.desk54 .tools54{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:10px 0}
+.tools54 progress{accent-color:#4633b0;width:100%}
+.line54{padding:10px 0;border-top:1px solid #dde6f6}
+#hub54,#launch54{margin:8px 0;width:100%;background:linear-gradient(110deg,#332f8b,#6551ce)!important}
+#sale54,#pause54{font:600 13px system-ui;color:#482e84}
+@media print{body:has(dialog.desk54[open])>*:not(.desk54),.desk54 button{display:none!important}dialog.desk54[open]{position:static;box-shadow:none!important;width:100%!important}}
+#open55,#extra55{background:#e8e5ff!important;color:#392781!important;border:0;border-radius:12px;font:600 14px system-ui;padding:10px;width:100%;margin:6px 0}
+.desk54 section button{margin:4px 3px 4px 0}
+.bars55{display:flex;align-items:flex-end;gap:3px;height:140px;background:linear-gradient(transparent 49%,#edeafa 50%,transparent 51%)}
+.bars55 button{width:0!important;flex:1;min-height:22px!important;font-size:10px!important;padding:0!important;margin:0!important;border-radius:5px!important}

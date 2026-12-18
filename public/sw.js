@@ -1,0 +1,5 @@
+self.addEventListener('install',()=>self.skipWaiting())
+self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()))
+self.addEventListener('fetch',e=>{if(e.request.mode==='navigate')e.respondWith(fetch(e.request).catch(()=>new Response('Notiva is offline. Reconnect to check orders.',{headers:{'Content-Type':'text/plain'}})))})
+self.addEventListener('push',e=>e.waitUntil(self.registration.showNotification('Notiva',{body:e.data?.text()||'Order update',icon:'/192.png'})))
+self.addEventListener('notificationclick',e=>{e.notification.close();e.waitUntil(self.clients.openWindow('/#orders54'))})
